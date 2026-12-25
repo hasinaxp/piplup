@@ -1,0 +1,135 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// One invocation per (instance, cluster) pair. Survivors become draw
+// commands, which the GPU then runs by itself.
+layout(local_size_x = 128) in;
+
+// What is hidden behind something else is found in two rounds. FIRST drops clusters that are behind what was drawn
+// the frame before, and lists them. The rest is drawn, and gives this frame's depth. AGAIN tests the listed ones
+// against that, and those that did come into view are drawn after all: so nothing is ever missing.
+const uint EVERYTHING_VISIBLE = 0, FIRST = 1, AGAIN = 2;    // scene.occlusion
+
+// Grows `box`, in -1 to 1 across the screen, to hold a sphere, and `nearest` to the depth of its nearest point.
+void add_sphere(mat4 m, vec3 center, float radius, inout vec4 box, inout float nearest) {
+    mat4 rows = transpose(m);
+    vec4 c = m * vec4(center, 1);
+    float r2 = radius * radius, near_plane = m[3].z, front = c.w - radius * length(rows[3].xyz);
+    if (front <= near_plane) { nearest = 1e9; return; }     // reaches the camera: cannot be hidden
+    nearest = max(nearest, near_plane / front);
+    // The planes through the eye that touch the sphere: (row - t * rows[3]) . center = radius * its length, solved for t.
+    float a = c.w * c.w - r2 * dot(rows[3].xyz, rows[3].xyz);
+    vec2 b = c.xy * c.w - r2 * vec2(dot(rows[0].xyz, rows[3].xyz), dot(rows[1].xyz, rows[3].xyz));
+    vec2 k = c.xy * c.xy - r2 * vec2(dot(rows[0].xyz, rows[0].xyz), dot(rows[1].xyz, rows[1].xyz));
+    vec2 root = sqrt(max(b * b - a * k, 0));
+    box = vec4(min(box.xy, (b - root) / a), max(box.zw, (b + root) / a));
+}
+
+// Is everything in the box, no nearer than `nearest`, behind what the pyramid was made from?
+bool is_hidden(vec4 box, float nearest) {
+    vec2 screen = vec2(scene.width, scene.height);
+    vec4 pixels = (box * 0.5 + 0.5) * screen.xyxy + vec4(-0.01, -0.01, 0.01, 0.01);
+    if (any(lessThan(pixels.zw, vec2(0))) || any(greaterThanEqual(pixels.xy, screen))) return false;   // was off screen: unknown
+    uvec2 low = uvec2(max(pixels.xy, 0)), high = uvec2(min(pixels.zw, screen - 1));
+    // the level where the box covers at most 2x2 values
+    uint span = max(high.x - low.x, high.y - low.y), shift = span == 0 ? 1 : uint(findMSB(span)) + 1, start = 0;
+    uvec2 size = (uvec2(scene.width, scene.height) + 1) / 2;
+    for (uint i = 1; i < shift; i++) { start += size.x * size.y; size = (size + 1) / 2; }
+    low >>= shift; high >>= shift;
+    float farthest = min(min(scene.pyramid.v[start + low.y * size.x + low.x],  scene.pyramid.v[start + low.y * size.x + high.x]),
+                         min(scene.pyramid.v[start + high.y * size.x + low.x], scene.pyramid.v[start + high.y * size.x + high.x]));
+    return nearest * 1.0001 < farthest;
+}
+
+float largest_scale(mat4 m) { return sqrt(max(dot(m[0], m[0]), max(dot(m[1], m[1]), dot(m[2], m[2])))); }
+
+// Would an error of so many metres, somewhere in this sphere, show?
+bool shows(float error, vec4 sphere, mat4 place) {
+    float scale = largest_scale(place), size = error * scale * scene.lod_scale;
+    if (scene.min_radius > 0) return size > 1;      // a shadow map: the sun is equally far from everything
+    return size > max(distance((place * vec4(sphere.xyz, 1)).xyz, scene.camera.xyz) - sphere.w * scale, scene.near_plane);
+}
+
+void main() {
+    uint candidate = gl_GlobalInvocationID.x;
+    if (scene.occlusion == AGAIN) {
+        if (candidate >= scene.hidden.count) return;
+        candidate = scene.hidden.v[candidate];
+    } else if (candidate >= scene.candidate_count) return;
+
+    // Which instance owns this candidate: the last one whose first_candidate <= ours.
+    uint lo = 0, hi = scene.instance_count - 1;
+    while (lo < hi) {
+        uint mid = (lo + hi + 1) / 2;
+        if (scene.instances.v[mid].first_candidate <= candidate) lo = mid; else hi = mid - 1;
+    }
+    Instance instance = scene.instances.v[lo];
+    uint cluster_index = instance.first_cluster + candidate - instance.first_candidate;
+    Cluster cluster = scene.clusters.v[cluster_index];
+
+    // See-through things must be drawn from far to near, which is the order they come in. So each of their clusters
+    // has its own place among the commands, and one that is culled leaves an empty command there.
+    bool see_through = (instance.flags & SEE_THROUGH) != 0;
+    if (see_through) scene.commands.v[scene.first_command[0] + candidate] = Command(0, 0, 0, 0, 0);
+    if (see_through && scene.min_radius > 0) return;    // casts no shadow
+
+    // The right level of detail: good enough itself, while what would replace it is not.
+    mat4 lod_place = instance.transform;
+    if (instance.first_bone != 0) lod_place = lod_place * scene.bones.v[instance.first_bone];
+    if (shows(cluster.lod_error, cluster.lod_sphere, lod_place) || !shows(cluster.coarser_error, cluster.coarser_sphere, lod_place)) return;
+
+    uint flags = scene.materials.v[instance.material].flags;
+    bool two_sided = (flags & TWO_SIDED) != 0;
+    if (scene.min_radius > 0 && (flags & NO_SHADOW) != 0) return;
+    if (scene.in_mirror != 0 && (flags & (MIRROR | NO_REFLECTION)) != 0) return;
+
+    if (scene.culling != 0) {
+        // Bones pull a vertex to somewhere between the places where each bone alone would put it. So when the sphere is
+        // outside a plane under every bone that moves this cluster, all of the cluster is. Without bones: one place.
+        bool skinned = instance.first_bone != 0;
+        uint places = skinned ? cluster.joint_count : 1, outside = 31;
+        bool small = true, covered = scene.shadow_hole.z > 0;
+        bool test_hidden = scene.occlusion != EVERYTHING_VISIBLE && !see_through;
+        vec4 box = vec4(1e9, 1e9, -1e9, -1e9);
+        float nearest = 0;
+        for (uint p = 0; p < places; p++) {
+            mat4 place = instance.transform;
+            if (skinned) place = place * scene.bones.v[instance.first_bone + scene.joints.v[cluster.first_joint + p]];
+            vec3 center = (place * vec4(cluster.sphere.xyz, 1)).xyz;
+            float radius = cluster.sphere.w * largest_scale(place);
+            for (int i = 0; i < 5; i++)
+                if (dot(scene.planes[i], vec4(center, 1)) >= -radius) outside &= ~(1u << i);
+            small = small && radius < scene.min_radius;
+            if (test_hidden) add_sphere(scene.occlusion == FIRST ? scene.old_view_proj : scene.view_proj, center, radius, box, nearest);
+            // Its shadow only falls where a sharper map is read instead.
+            vec2 at = (scene.view_proj * vec4(center, 1)).xy - scene.shadow_hole.xy;
+            covered = covered && max(abs(at.x), abs(at.y)) + radius * scene.shadow_hole.w < scene.shadow_hole.z;
+        }
+        if (outside != 0 || small || covered) return;
+
+        // Every triangle faces away? Done in object space, where the cone stays valid even
+        // under non-uniform scale (which side of a plane a point is on survives any transform).
+        // Bones bend the cluster, and with it the cone, so then there is no telling.
+        if (!two_sided && !skinned) {
+            mat3 m = mat3(instance.transform);
+            vec3 to_cluster = cluster.sphere.xyz - inverse(m) * (scene.camera.xyz - instance.transform[3].xyz);
+            if (dot(to_cluster, cluster.cone_axis) >= cluster.cone_cutoff * length(to_cluster) + cluster.sphere.w) return;
+        }
+
+        if (test_hidden && is_hidden(box, nearest)) {
+            if (scene.occlusion == FIRST) scene.hidden.v[atomicAdd(scene.hidden.count, 1)] = candidate;
+            return;
+        }
+    }
+
+    if (see_through) {
+        atomicAdd(scene.counts.see_through, 1);
+        atomicAdd(scene.counts.triangles, cluster.triangle_count);
+        scene.commands.v[scene.first_command[0] + candidate] = Command(cluster.triangle_count * 3, 1, cluster.first_index, 0, lo);
+        return;
+    }
+    uint list = (flags & CUTOUT) != 0 ? 3 : two_sided ? 1 : determinant(mat3(instance.transform)) < 0 ? 2 : 0;
+    uint slot = scene.first_command[list] + atomicAdd(scene.counts.draws[list], 1);
+    atomicAdd(scene.counts.triangles, cluster.triangle_count);
+    scene.commands.v[slot] = Command(cluster.triangle_count * 3, 1, cluster.first_index, 0, lo);
+}

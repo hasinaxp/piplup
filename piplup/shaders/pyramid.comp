@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "common.glsl"
+// Makes one level of the depth pyramid that cull.comp finds hidden clusters with. Level 0 has one value for every
+// 2x2 pixels, each next level one for every 2x2 values: the farthest depth among them. `first_draw` is the level.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) uniform sampler2DMS multisampled[];
+
+void main() {
+    uvec2 finer = uvec2(scene.width, scene.height), size = (finer + 1) / 2;
+    uint from = 0, to = 0;      // where the finer level and this one start
+    for (uint i = 0; i < first_draw; i++) { from = to; to += size.x * size.y; finer = size; size = (size + 1) / 2; }
+
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= size.x * size.y) return;
+    uvec2 at = uvec2(id % size.x, id / size.x) * 2;
+    float farthest = 1;         // depth is near_plane / distance, so the farthest is the smallest
+    for (uint i = 0; i < 4; i++) {
+        uvec2 p = min(at + uvec2(i & 1, i >> 1), finer - 1);
+        if (first_draw > 0) farthest = min(farthest, scene.pyramid.v[from + p.y * finer.x + p.x]);
+        else for (int s = 0; s < 4; s++) farthest = min(farthest, texelFetch(multisampled[nonuniformEXT(scene.screen_depth)], ivec2(p), s).r);
+    }
+    scene.pyramid.v[to + id] = farthest;
+}
