@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_ray_query : require
+#include "common.glsl"
+layout(set = 0, binding = 0) uniform sampler2D textures[];
+#include "probes.glsl"
+// Fills the probes of probes.glsl, a quarter of them at a time. first_draw = which quarter * 4 + the step: 0 sends rays,
+// 1 and 2 turn what they found into light and distances by direction, 3 notes that it was done.
+layout(local_size_x = 64) in;
+
+const float PI = 3.14159265;
+const int RAYS = 128, A_QUARTER = PROBES.x * PROBES.y * PROBES.z / 4;
+int first_probe = int(first_draw / 4) * A_QUARTER;
+
+uint random_state;
+float random() {        // PCG
+    random_state = random_state * 747796405u + 2891336453u;
+    uint word = ((random_state >> ((random_state >> 28) + 4)) ^ random_state) * 277803737u;
+    return float((word >> 22 ^ word) >> 8) / 16777216;
+}
+
+// Spread evenly over the sphere, and turned differently each frame.
+vec3 ray_direction(int ray) {
+    float y = 1 - (2 * ray + 1) / float(RAYS), around = ray * 2.39996323, r = sqrt(max(1 - y * y, 0));
+    vec3 d = vec3(cos(around) * r, y, sin(around) * r);
+    random_state = scene.probe_frame * 9781u + 1u;
+    float u = random(), a = random() * 2 * PI, b = random() * 2 * PI;
+    vec4 q = vec4(sqrt(1 - u) * vec2(sin(a), cos(a)), sqrt(u) * vec2(sin(b), cos(b)));         // any turn, all as likely
+    return d + 2 * cross(q.xyz, cross(q.xyz, d) + q.w * d);
+}
+
+// The probe's cell in the grid as it is now.
+ivec3 cell_of(int number) {
+    ivec3 low = ivec3(number % PROBES.x, number / (PROBES.x * PROBES.z), number / PROBES.x % PROBES.z);
+    return scene.probe_start.xyz + ((low - scene.probe_start.xyz) & (PROBES - 1));
+}
+int updates_of(int number, ivec3 cell) {
+    Probe probe = scene.probes.v[number];
+    return scene.probes_are_new != 0 || probe.cell != cell ? 0 : abs(probe.updates);
+}
+
+struct Corner { vec3 normal; vec2 uv; };
+Corner corner_at(uint triangle, vec2 where, out Instance instance, int number) {
+    instance = scene.instances.v[number];
+    vec3 w = vec3(1 - where.x - where.y, where);
+    Corner c = Corner(vec3(0), vec2(0));
+    for (int i = 0; i < 3; i++) {
+        Vertex v = scene.vertices.v[scene.ray_indices.v[triangle * 3 + i]];
+        c.normal += vec3(v.nx, v.ny, v.nz) * w[i];
+        c.uv += vec2(v.u, v.v) * w[i];
+    }
+    return c;
+}
+
+rayQueryEXT ray;
+// Follows a ray to what it hits first, or with `any` to anything. Only cutouts stop it on the way, to look for holes.
+bool follow(vec3 from, vec3 dir, float reach, bool any) {
+    rayQueryInitializeEXT(ray, accelerationStructureEXT(scene.ray_world), any ? gl_RayFlagsTerminateOnFirstHitEXT : 0, 0xFF, from, 0.001, dir, reach);
+    while (rayQueryProceedEXT(ray)) {
+        Instance instance;
+        Corner c = corner_at(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(ray, false) + rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
+                             rayQueryGetIntersectionBarycentricsEXT(ray, false), instance, rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false));
+        Material material = scene.materials.v[instance.material];
+        if (textureLod(textures[nonuniformEXT(material.texture_id)], c.uv * material.uv_scale, 2).a >= material.alpha_cutoff) rayQueryConfirmIntersectionEXT(ray);
+    }
+    return rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// The colour of a texture where detail does not matter.
+vec3 rough_look(uint map, vec2 uv) {
+    int levels = textureQueryLevels(textures[nonuniformEXT(map)]);
+    return textureLod(textures[nonuniformEXT(map)], uv, max(levels - 6, 0)).rgb;
+}
+
+vec3 lamp_arrives(Light l, vec3 p, vec3 n, out vec3 dir, out float away) {
+    vec3 to = l.position - p;
+    float d2 = dot(to, to), x = d2 / (l.radius * l.radius);
+    away = sqrt(max(d2, 1e-8));
+    dir = to / away;
+    if (x >= 1) return vec3(0);
+    float cone = clamp(l.cone_scale * -dot(dir, l.direction) + l.cone_offset, 0, 1);
+    return l.color * ((1 - x * x) * (1 - x * x) * cone * cone * max(dot(n, dir), 0) / max(d2, 0.01));
+}
+
+// Light sent back along the ray, and how far it went; less than 0 when it hit the back of something.
+vec4 look_along(vec3 from, vec3 dir) {
+    if (!follow(from, dir, 1e4, false)) return vec4(sky(dir), 1e4);
+    float away = rayQueryGetIntersectionTEXT(ray, true);
+    Instance instance;
+    Corner c = corner_at(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(ray, true) + rayQueryGetIntersectionPrimitiveIndexEXT(ray, true),
+                         rayQueryGetIntersectionBarycentricsEXT(ray, true), instance, rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true));
+    mat3 m = mat3(instance.transform);
+    vec3 n = normalize(mat3(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])) * c.normal) * sign(determinant(m));
+    Material material = scene.materials.v[instance.material];
+    if (dot(n, dir) > 0) {
+        if ((material.flags & TWO_SIDED) == 0) return vec4(0, 0, 0, -away);
+        n = -n;
+    }
+    vec2 uv = c.uv * material.uv_scale;
+    vec3 light = material.emissive;
+    if (material.emissive_map != 0) light *= rough_look(material.emissive_map, uv);
+    if (material.surface_map != 0) material.metallic *= rough_look(material.surface_map, uv).b;
+    // Metal sends back what it reflects; seen from far that is as good as a colour.
+    vec3 albedo = min(rough_look(material.texture_id, uv) * material.color * vec3(unpackUnorm2x16(instance.tint_rg), unpackUnorm2x16(instance.tint_ba).x), 0.95);
+    vec3 p = from + dir * away + n * 0.005, sum = vec3(0);
+
+    float to_sun = dot(n, scene.to_sun.xyz);
+    if (to_sun > 0 && scene.to_sun.y > 0 && dot(scene.sun_color.rgb, vec3(1)) > 0 && !follow(p, scene.to_sun.xyz, 1e4, true)) sum += scene.sun_color.rgb * to_sun / PI;
+    // One lamp stands for all: out of up to 16, one is picked, more likely the more light it brings, and counts for more
+    // the less likely it was. (Resampled importance sampling, Talbot 2005.)
+    int looks = int(min(scene.light_count, 16u));
+    float total = 0, picked = 0;
+    vec3 arrives = vec3(0), to_lamp;
+    float lamp_away;
+    for (int i = 0; i < looks; i++) {
+        uint which = scene.light_count <= 16 ? i : min(uint(random() * scene.light_count), scene.light_count - 1);
+        vec3 way; float d;
+        vec3 one = lamp_arrives(scene.lights.v[which], p, n, way, d);
+        float weight = dot(one, vec3(0.2126, 0.7152, 0.0722));
+        total += weight;
+        if (weight > 0 && random() * total <= weight) { arrives = one; picked = weight; to_lamp = way; lamp_away = d; }
+    }
+    if (picked > 0 && !follow(p, to_lamp, max(lamp_away - 0.05, 0.002), true)) sum += arrives * (total / picked * scene.light_count / looks) / PI;
+    // And what the probes had, so light goes on bouncing from frame to frame.
+    vec3 ambient;
+    vec4 unused;
+    if (scene.probes_are_new == 0) {
+        float known = probe_light(p, n, -dir, n, ambient, unused);
+        sum += mix(outdoors(n), ambient, known);
+    }
+    return vec4(min(light + albedo * sum, 1000), away);
+}
+
+void send(uint id) {
+    int number = first_probe + int(id) / RAYS, which = int(id) % RAYS;
+    vec3 dir = ray_direction(which);
+    random_state = (id + first_probe * RAYS) * 7919u + scene.probe_frame * 104729u;
+    random();
+    vec4 seen = look_along(vec3(cell_of(number)) * scene.probe_spacing, dir);
+    scene.probe_rays.v[id] = seen;
+}
+
+// The middle of a texel, as a direction. Those of the edge are the ones across.
+vec3 texel_direction(ivec2 texel, int side) {
+    vec2 p = (vec2(texel) - 0.5) / (side - 2) * 2 - 1;
+    if (abs(p.x) > 1) p = vec2(sign(p.x) * 2 - p.x, -p.y);
+    if (abs(p.y) > 1) p = vec2(-p.x, sign(p.y) * 2 - p.y);
+    return unfold(p);
+}
+
+void blend(uint id, int side, bool light) {
+    int texels = side * side, slot = int(id) / texels, number = first_probe + slot;
+    ivec2 texel = ivec2(id % side, int(id) % texels / side);
+    vec3 toward = texel_direction(texel, side);
+    vec4 sum = vec4(0);         // light and how much of it is open sky, or the distance and its square
+    float weights = 0, longest = scene.probe_spacing * 2.6;         // further than any point that asks this probe
+    for (int r = 0; r < RAYS; r++) {
+        vec4 seen = scene.probe_rays.v[slot * RAYS + r];
+        float weight = max(dot(ray_direction(r), toward), 0);
+        if (light) {
+            if (seen.w < 0) continue;
+            sum += vec4(seen.rgb, seen.w >= 1e4 ? 1 : 0) * weight;
+        } else {
+            weight = pow(weight, 50);
+            float away = min(seen.w < 0 ? -seen.w * 0.2 : seen.w, longest);
+            sum += vec4(away, away * away, 0, 0) * weight;
+        }
+        weights += weight;
+    }
+    sum /= max(weights, 1e-4);
+    if (light) sum.rgb = pow(sum.rgb, vec3(0.2));
+
+    ivec2 at = ivec2(number % PROBES_ACROSS.x, number / PROBES_ACROSS.x) * side + texel;
+    int where = at.y * PROBES_ACROSS.x * side + at.x, updates = updates_of(number, cell_of(number));
+    float share = max(1.0 / (updates + 1), 0.03);       // the average so far, then one that slowly forgets
+    if (light) {
+        ProbeLight store = scene.probe_light_texels;
+        vec4 before = vec4(unpackHalf2x16(store.v[where].x), unpackHalf2x16(store.v[where].y)), change = abs(sum - before);
+        if (updates > 0) {
+            if (max(change.r, max(change.g, change.b)) > 0.25) share = max(share, 0.3);        // a light went on or off
+            sum = mix(before, sum, share);
+        }
+        store.v[where] = uvec2(packHalf2x16(sum.rg), packHalf2x16(sum.ba));
+    } else {
+        vec2 result = sum.xy;
+        if (updates > 0) result = mix(unpackHalf2x16(scene.probe_distance_texels.v[where]), result, share);
+        scene.probe_distance_texels.v[where] = packHalf2x16(result);
+    }
+}
+
+void finish(uint slot) {
+    int number = first_probe + int(slot), backs = 0;
+    for (int r = 0; r < RAYS; r++) if (scene.probe_rays.v[slot * RAYS + r].w < 0) backs++;
+    ivec3 cell = cell_of(number);
+    int updates = min(updates_of(number, cell) + 1, 1000);
+    scene.probes.v[number] = Probe(cell, backs * 4 > RAYS ? -updates : updates);        // sees mostly backs: it is inside something
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x, step = first_draw & 3;
+    if (step == 0) send(id);
+    else if (step == 1) blend(id, LIGHT_SIDE, true);
+    else if (step == 2) blend(id, DISTANCE_SIDE, false);
+    else finish(id);
+}

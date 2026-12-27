@@ -10,6 +10,8 @@ struct pip_texture_options {
     bool pixelated = false;     // hard-edged pixels (pixel art) instead of smooth
     bool clamp     = false;     // stretch the border outward instead of repeating
     bool linear    = false;     // the values are data (normals, roughness), not sRGB colours
+    bool compress  = false;     // a quarter of the memory, and faster to draw, but a little less exact (BC7). For photos and
+                                // painted surfaces of 512 pixels and up; not for pixel art. Slow the first time, then cached
 };
 
 pip_texture pip_load_texture(const char* png_path, const pip_texture_options& options = {});   // {} on failure
@@ -31,15 +33,65 @@ static uint32_t pip__texture_index(const char* function, pip_texture texture) {
     return 0;
 }
 
+// A texture as far as it can be worked out without the GPU.
+struct pip__baked_texture {
+    std::vector<uint8_t> bytes;             // empty = there is none
+    int width = 0, height = 0, levels = 0;  // levels 0 = plain pixels
+    pip_texture_options options;
+};
+
+// Fills in the rest of `out` from the cache.
+static bool pip__find_compressed(uint64_t key, pip__baked_texture& out) {
+    pip__blob blob;
+    std::vector<int> size;
+    if (!pip__load_cached(key, blob) || !blob.get(size) || size.size() != 3 || !blob.get(out.bytes)) return false;
+    out.width = size[0]; out.height = size[1]; out.levels = size[2];
+    return true;
+}
+static uint64_t pip__compressed_key(const void* data, size_t bytes, const pip_texture_options& options) { return pip__hash(data, bytes, options.linear ? 71 : 70); }
+static void pip__compress(const void* rgba, uint64_t key, pip__baked_texture& out) {
+    out.bytes = pip__bc7_levels((const uint8_t*)rgba, out.width, out.height, !out.options.linear, out.levels);
+    pip__blob blob;
+    blob.put(std::vector<int>{ out.width, out.height, out.levels });
+    blob.put(out.bytes);
+    pip__save_cached(key, blob);
+}
+
+// From a PNG in memory. Runs on any thread. An unreadable one is reported and gives no bytes.
+static pip__baked_texture pip__bake_texture(const std::vector<uint8_t>& png, const pip_texture_options& options) {
+    pip__baked_texture out;
+    out.options = options;
+    const bool compress = options.compress && pip__gpu_can_compress();
+    uint64_t key = compress ? pip__compressed_key(png.data(), png.size(), options) : 0;
+    if (compress && pip__find_compressed(key, out)) return out;
+    pip_image image = pip_load_image_memory(png.data(), png.size());
+    if (!image.pixels) return out;
+    out.width = image.width;
+    out.height = image.height;
+    if (compress) pip__compress(image.pixels, key, out);
+    else out.bytes.assign(image.pixels, image.pixels + (size_t)image.width * image.height * 4);
+    pip_free_image(image);
+    return out;
+}
+
+static pip_texture pip__upload_texture(const void* bytes, int width, int height, int levels, const pip_texture_options& options) {
+    pip__texture_format format = { .srgb = !options.linear, .mipmaps = true, .pixelated = options.pixelated, .clamp = options.clamp };
+    uint32_t id = levels ? pip__gpu_create_bc7_texture(bytes, width, height, levels, format) : pip__gpu_create_texture(bytes, width, height, format);
+    return id ? pip_texture{ pip__texture_slots.handle(id), width, height } : pip_texture{};
+}
+
 pip_texture pip_make_texture(const void* rgba, int width, int height, const pip_texture_options& options) {
     if (!pip__need_init("pip_make_texture")) return {};
     if (!rgba || width <= 0 || height <= 0 || width > 16384 || height > 16384) {
         pip__error("pip_make_texture needs pixels and a size from 1 to 16384 (got %dx%d)", width, height);
         return {};
     }
-    uint32_t id = pip__gpu_create_texture(rgba, width, height, { .srgb = !options.linear, .mipmaps = true,
-                                                                 .pixelated = options.pixelated, .clamp = options.clamp });
-    return id ? pip_texture{ pip__texture_slots.handle(id), width, height } : pip_texture{};
+    if (!options.compress || !pip__gpu_can_compress()) return pip__upload_texture(rgba, width, height, 0, options);
+    pip__baked_texture baked = { .width = width, .height = height, .options = options };
+    size_t bytes = (size_t)width * height * 4;
+    uint64_t key = pip__hash(&width, sizeof width, pip__compressed_key(rgba, bytes, options));
+    if (!pip__find_compressed(key, baked)) pip__compress(rgba, key, baked);
+    return pip__upload_texture(baked.bytes.data(), width, height, baked.levels, options);
 }
 
 pip_texture pip_load_texture(const char* path, const pip_texture_options& options) {

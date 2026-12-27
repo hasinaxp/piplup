@@ -26,6 +26,30 @@ static void pip__mouse_button(HWND window, uint32_t id, int button, bool down) {
     else if (!held[PIP_MOUSE_LEFT] && !held[PIP_MOUSE_RIGHT] && !held[PIP_MOUSE_MIDDLE]) ReleaseCapture();
 }
 
+// The pointer stays inside the window while it is in front.
+static void pip__hold_pointer(uint32_t id) {
+    HWND window = pip__hwnd(id);
+    if (!pip__windows[id].mouse_captured || GetForegroundWindow() != window) return;
+    RECT area;
+    GetClientRect(window, &area);
+    MapWindowPoints(window, nullptr, (POINT*)&area, 2);
+    ClipCursor(&area);
+}
+
+static void pip__raw_input(uint32_t id, HRAWINPUT handle) {
+    RAWINPUT input;
+    UINT size = sizeof input;
+    if (!pip__windows[id].mouse_captured || GetRawInputData(handle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
+    if (input.header.dwType != RIM_TYPEMOUSE) return;
+    const RAWMOUSE& m = input.data.mouse;
+    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) { pip__on_mouse_raw(id, (float)m.lLastX, (float)m.lLastY); return; }
+    // tablets and remote desktops say where the pointer is, not how far it went
+    static POINT last = { -1, -1 };
+    POINT now = { MulDiv(m.lLastX, GetSystemMetrics(SM_CXVIRTUALSCREEN), 65535), MulDiv(m.lLastY, GetSystemMetrics(SM_CYVIRTUALSCREEN), 65535) };
+    if (last.x >= 0) pip__on_mouse_raw(id, (float)(now.x - last.x), (float)(now.y - last.y));
+    last = now;
+}
+
 static LRESULT CALLBACK pip__window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     uint32_t id = (uint32_t)GetWindowLongPtrW(window, GWLP_USERDATA);
     if (id < pip__windows.size() && pip__hwnd(id) == window) switch (message) {
@@ -38,7 +62,10 @@ static LRESULT CALLBACK pip__window_proc(HWND window, UINT message, WPARAM w, LP
         case WM_MBUTTONDOWN: case WM_MBUTTONUP: pip__mouse_button(window, id, PIP_MOUSE_MIDDLE, message == WM_MBUTTONDOWN); return 0;
         case WM_MOUSEMOVE:  pip__on_mouse_move(id, (float)(short)LOWORD(l), (float)(short)HIWORD(l)); return 0;
         case WM_MOUSEWHEEL: pip__on_wheel(id, (float)GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA); return 0;
-        case WM_KILLFOCUS:  pip__on_focus_lost(id); break;
+        case WM_INPUT:      pip__raw_input(id, (HRAWINPUT)l); break;
+        case WM_SETCURSOR:  if (LOWORD(l) == HTCLIENT && pip__windows[id].mouse_captured) { SetCursor(nullptr); return true; } break;
+        case WM_SETFOCUS: case WM_SIZE: case WM_MOVE: pip__hold_pointer(id); break;
+        case WM_KILLFOCUS:  if (pip__windows[id].mouse_captured) ClipCursor(nullptr); pip__on_focus_lost(id); break;
     }
     return DefWindowProcW(window, message, w, l);
 }
@@ -58,16 +85,45 @@ static bool pip__platform_create_window(uint32_t id, const pip_config& config) {
     if (!window) return false;
     SetWindowLongPtrW(window, GWLP_USERDATA, id);
     pip__windows[id].native = window;
+    if (config.fullscreen) { pip__windows[id].fullscreen = true; pip__platform_set_fullscreen(id, true); }
     return true;
 }
 
 static void pip__platform_destroy_window(uint32_t id) {
     HWND window = pip__hwnd(id);
+    if (pip__windows[id].mouse_captured) ClipCursor(nullptr);
     pip__windows[id].native = nullptr;      // so its last messages are ignored
     DestroyWindow(window);
 }
 static void pip__platform_show_window(uint32_t id) { ShowWindow(pip__hwnd(id), SW_SHOW); }
 static void pip__platform_set_title(uint32_t id, const char* title) { SetWindowTextW(pip__hwnd(id), pip__widen(title).c_str()); }
+static void pip__platform_capture_mouse(uint32_t id, bool on) {
+    RAWINPUTDEVICE mouse{ .usUsagePage = 1, .usUsage = 2, .dwFlags = on ? 0u : RIDEV_REMOVE, .hwndTarget = on ? pip__hwnd(id) : nullptr };
+    if (!RegisterRawInputDevices(&mouse, 1, sizeof mouse) && on) pip__error("pip_capture_mouse: Windows did not hand over the mouse");
+    if (on) pip__hold_pointer(id);
+    else ClipCursor(nullptr);
+    if (GetForegroundWindow() == pip__hwnd(id)) SetCursor(on ? nullptr : LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW));
+}
+static void pip__platform_set_fullscreen(uint32_t id, bool on) {
+    static std::unordered_map<uint32_t, WINDOWPLACEMENT> before;        // where each window was
+    HWND window = pip__hwnd(id);
+    LONG_PTR visible = GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE;
+    if (on) {
+        before[id] = { .length = sizeof(WINDOWPLACEMENT) };
+        GetWindowPlacement(window, &before[id]);
+        MONITORINFO monitor{ .cbSize = sizeof monitor };
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+        const RECT& r = monitor.rcMonitor;
+        SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP | visible);
+        SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowLongPtrW(window, GWL_STYLE, WS_OVERLAPPEDWINDOW | visible);
+        WINDOWPLACEMENT& placement = before[id];
+        if (!visible) placement.showCmd = SW_HIDE;
+        SetWindowPlacement(window, &placement);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    }
+}
 static void pip__platform_window_size(uint32_t id, int* width, int* height) {
     RECT rect{};
     GetClientRect(pip__hwnd(id), &rect);
@@ -100,6 +156,41 @@ static bool pip__platform_write_file(const char* path, const void* data, size_t 
     if (!file) return false;
     bool ok = fwrite(data, 1, size, file) == size;
     return fclose(file) == 0 && ok;
+}
+
+static int pip__platform_run(const std::vector<std::string>& command, std::string& output) {
+    std::string line;
+    for (auto& part : command) line += (line.empty() ? "\"" : " \"") + part + "\"";      // file names cannot contain a quote
+    std::wstring wide(MultiByteToWideChar(CP_UTF8, 0, line.c_str(), -1, nullptr, 0), 0);
+    MultiByteToWideChar(CP_UTF8, 0, line.c_str(), -1, wide.data(), (int)wide.size());
+    SECURITY_ATTRIBUTES inherit{ sizeof inherit, nullptr, true };
+    HANDLE read, write;
+    if (!CreatePipe(&read, &write, &inherit, 0)) return -1;
+    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW start{ .cb = sizeof start, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = write, .hStdError = write };
+    PROCESS_INFORMATION process;
+    bool started = CreateProcessW(nullptr, wide.data(), nullptr, nullptr, true, CREATE_NO_WINDOW, nullptr, nullptr, &start, &process);
+    CloseHandle(write);
+    DWORD code = (DWORD)-1, count;
+    char text[4096];
+    if (started) {
+        while (ReadFile(read, text, sizeof text, &count, nullptr) && count) output.append(text, count);
+        WaitForSingleObject(process.hProcess, INFINITE);
+        GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    CloseHandle(read);
+    return (int)code;
+}
+
+static std::string pip__platform_cache_folder() {
+    wchar_t folder[1024];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", folder, 1024);
+    if (!length || length >= 1024) return {};
+    std::string utf8(WideCharToMultiByte(CP_UTF8, 0, folder, (int)length, nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, folder, (int)length, utf8.data(), (int)utf8.size(), nullptr, nullptr);
+    return utf8 + "\\piplup\\cache";
 }
 
 static std::vector<std::string> pip__platform_default_fonts() {

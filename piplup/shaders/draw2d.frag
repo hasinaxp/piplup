@@ -12,7 +12,7 @@ layout(location = 0) out vec4 out_color;
 void main() {
     vec4 texel = textureGrad(textures[nonuniformEXT(tex.x)], clamp(uv, uv_bounds.xy, uv_bounds.zw), dFdx(uv), dFdy(uv));
     float coverage;
-    if (tex.y != 0) {       // a letter: the texel is the distance to its outline
+    if (tex.y == 1) {       // a letter: the texel is the distance to its outline
         coverage = clamp((texel.r - 0.5) * shape.w + 0.5, 0, 1);
         texel = vec4(1);
     } else {                // distance to a rounded rectangle, in pixels, negative inside
@@ -20,6 +20,10 @@ void main() {
         float d = length(max(q, 0)) + min(max(q.x, q.y), 0) - shape.z;
         if (shape.w > 0) d = max(d, -d - shape.w);
         coverage = clamp(0.5 - d, 0, 1);
+    }
+    if (tex.y == 2) {       // what a window without a sky holds is multiplied by its alpha already
+        out_color = texel * vec4(color.rgb, 1) * color.a * coverage;
+        return;
     }
     vec4 c = texel * color;
     out_color = vec4(c.rgb, 1) * c.a * coverage;     // premultiplied

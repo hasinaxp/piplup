@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Which lights reach which part of the view. The view is cut into cells, 16 x 9 across the screen and 24 deep, and each
+// gets one bit per light. mesh.frag then only looks at the lights of the cell that a pixel is in.
+// shortcut: a spotlight counts as a whole ball; test its cone here when many narrow ones overlap
+layout(local_size_x = 64) in;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= LIGHT_CELLS.x * LIGHT_CELLS.y * LIGHT_CELLS.z) return;
+    uvec3 cell = uvec3(id % LIGHT_CELLS.x, id / LIGHT_CELLS.x % LIGHT_CELLS.y, id / (LIGHT_CELLS.x * LIGHT_CELLS.y));
+
+    // The box around the cell, along the view's own right, down and forward.
+    mat4 rows = transpose(scene.view_proj);
+    vec3 right = rows[0].xyz, down = rows[1].xyz, ahead = normalize(scene.ray_forward.xyz);
+    vec2 half_size = 1 / vec2(length(right), length(down));     // of the view, one metre ahead; anywhere, without perspective
+    vec2 low = vec2(cell.xy) / LIGHT_CELLS.xy * 2 - 1, high = vec2(cell.xy + 1) / LIGHT_CELLS.xy * 2 - 1;
+    float from = cell.z == 0 ? 0 : light_cell_start(cell.z), to = cell.z + 1 == LIGHT_CELLS.z ? 1e9 : light_cell_start(cell.z + 1);
+    vec2 reach = scene.ortho_range > 0 ? vec2(1) : vec2(from, to);
+    vec3 box_low = vec3(min(low * reach.x, low * reach.y) * half_size, from), box_high = vec3(max(high * reach.x, high * reach.y) * half_size, to);
+    right *= half_size.x;
+    down *= half_size.y;
+
+    for (uint word = 0; word < scene.light_words; word++) {
+        uint bits = 0;
+        for (uint i = word * 32; i < min(scene.light_count, word * 32 + 32); i++) {
+            Light l = scene.lights.v[i];
+            vec3 way = l.position - scene.camera.xyz, at = vec3(dot(way, right), dot(way, down), dot(way, ahead));
+            vec3 off = at - clamp(at, box_low, box_high);
+            if (dot(off, off) < l.radius * l.radius) bits |= 1u << (i & 31);
+        }
+        scene.light_grid.v[id * scene.light_words + word] = bits;
+    }
+}

@@ -1,6 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
 #include "common.glsl"
+#ifdef CUSTOM_VERTEX
+#include "surface.glsl"
+#include "custom.glsl"
+#endif
 layout(location = 0) out vec3 out_position;
 layout(location = 1) out vec3 out_normal;
 layout(location = 2) flat out uint out_instance;
@@ -26,6 +31,13 @@ void main() {
     out_position = (transform * vec4(v.px, v.py, v.pz, 1)).xyz;
     out_normal = cofactor * vec3(v.nx, v.ny, v.nz);
     out_uv = vec2(v.u, v.v);
+#ifdef CUSTOM_VERTEX
+    Point p = Point(out_position, out_normal, out_uv, scene.materials.v[scene.instances.v[gl_InstanceIndex].material].params, scene.instances.v[gl_InstanceIndex].custom);
+    vertex(p);
+    out_position = p.position;
+    out_normal = p.normal;
+    out_uv = p.uv;
+#endif
     // PIP_VIEW_CLUSTERS needs a number per cluster and no instance. Every vertex pays for an output, so they share.
     out_instance = scene.debug_view == 1 ? scene.commands.v[first_draw + gl_DrawID].first_index / 3 : gl_InstanceIndex;
     gl_Position = scene.view_proj * vec4(out_position, 1);

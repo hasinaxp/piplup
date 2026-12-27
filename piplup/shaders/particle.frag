@@ -18,14 +18,14 @@ void main() {
     float alpha = texel.a * p.color.a;
 
     // Fades out where it runs into something solid or into the camera, instead of being cut off in a line.
-    float here = scene.near_plane / gl_FragCoord.z, fade = clamp(here / p.size, 0, 1);
+    float here = distance_at(gl_FragCoord.z), fade = clamp(here / p.size, 0, 1);
     if (scene.in_mirror == 0) {
-        float solid = scene.near_plane / max(texelFetch(multisampled[nonuniformEXT(scene.screen_depth)], ivec2(gl_FragCoord.xy), 0).r, 1e-9);
+        float solid = distance_at(texelFetch(multisampled[nonuniformEXT(scene.screen_depth)], ivec2(gl_FragCoord.xy), 0).r);
         fade = min(fade, clamp((solid - here) / (p.size * 0.5), 0, 1));
     }
     alpha *= fade;
     if (alpha <= 0) discard;
     float hides = alpha * (1 - p.additive);
-    vec3 way = position - scene.camera.xyz;
-    out_color = vec4(max(add_fog_over(texel.rgb * light * alpha, hides, normalize(way), length(way)), 0), hides);
+    vec4 look = look_at(position);
+    out_color = vec4(max(add_fog_over(texel.rgb * light * alpha, hides, look.xyz, look.w), 0), hides);
 }

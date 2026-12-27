@@ -45,7 +45,7 @@ struct pip__gpu_quad {
     vec2 center, half_size, axis;       // axis = the rotated x direction
     float radius, thickness;            // for a letter, thickness is the width of the distance range in pixels
     vec4 uv;                            // left, top, right, bottom
-    uint32_t color, texture, is_letter, pad;
+    uint32_t color, texture, is_letter, pad;    // is_letter 2: the picture of a transparent window
 };
 static_assert(sizeof(pip__gpu_quad) == 64, "layout must match shaders/draw2d.vert");
 
@@ -98,11 +98,14 @@ void pip_draw_line(vec2 a, vec2 b, float thickness, pip_color color) {
 void pip_draw_image(pip_texture texture, pip_rect r, const pip_image_style& style) {
     if (!pip__need_frame("pip_draw_image")) return;
     if (!texture.id || !pip__texture_slots.holds(texture.id)) { pip__error("pip_draw_image: invalid texture: did loading it fail, or was it freed?"); return; }
+    uint32_t kind = 0;
+    for (const pip__window& w : pip__windows) if (w.picture == pip__slots::index(texture.id) && w.transparent) kind = 2;
+    if (pip__windows[pip__current].picture == pip__slots::index(texture.id)) { pip__error("pip_draw_image: a window cannot draw its own picture into itself"); return; }
     pip_rect s = style.source;
     if (!s.w || !s.h) s = { 0, 0, (float)texture.width, (float)texture.height };
     float w = (float)texture.width, h = (float)texture.height;
     pip__push_quad({ r.x + r.w / 2, r.y + r.h / 2 }, { r.w, r.h }, style.rotation, style.radius, 0, style.tint,
-                   { .uv = { s.x / w, s.y / h, (s.x + s.w) / w, (s.y + s.h) / h }, .texture = pip__slots::index(texture.id) });
+                   { .uv = { s.x / w, s.y / h, (s.x + s.w) / w, (s.y + s.h) / h }, .texture = pip__slots::index(texture.id), .is_letter = kind });
 }
 
 // Calls each(glyph, pen) for every character; returns the size of the whole text. Atlas pixels.
@@ -170,7 +173,7 @@ static void pip__flush_2d(uint32_t window) {
         fonts.dirty_top = PIP__ATLAS_SIZE;
         fonts.dirty_bottom = 0;
     }
-    for (auto& quad : layer.quads) if (quad.is_letter) quad.texture = pip__2d.atlas;
+    for (auto& quad : layer.quads) if (quad.is_letter == 1) quad.texture = pip__2d.atlas;
 
     int width = 0, height = 0;
     pip__gpu_window_size(window, &width, &height);

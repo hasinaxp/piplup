@@ -20,19 +20,24 @@ int  pip_error_count();
 #define PIP_BASE_IMPL
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 static struct {
     int errors;
     std::vector<std::string> reported;
+    std::mutex lock;                        // models load on another thread
 } pip__report;
 
 void pip_log(const char* format, ...) {
@@ -49,6 +54,7 @@ static void pip__error(const char* format, ...) {
     va_start(args, format);
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
+    std::lock_guard<std::mutex> hold(pip__report.lock);
     pip__report.errors++;
     for (auto& old : pip__report.reported) if (old == text) return;
     if (pip__report.reported.size() < 100) { pip__report.reported.push_back(text); pip_log("piplup error: %s", text); }
@@ -83,6 +89,20 @@ struct pip__slots {
     void end(uint32_t handle) { uint16_t& u = uses[index(handle)]; u = (u + 1) & 4095; }    // no longer valid...
     void reuse(uint32_t handle) { unused.push_back(index(handle)); }                        // ...and nothing needs its number any more
 };
+
+static thread_local bool pip__in_background = false;    // on the loading thread: leaves half of the cores to the game
+
+// Calls work(0) to work(count - 1), spread over all cores, and returns when all are done.
+template <typename F> static void pip__on_all_cores(size_t count, const F& work) {
+    std::atomic<size_t> taken = 0;
+    auto run = [&] { for (size_t i; (i = taken++) < count;) work(i); };
+    std::vector<std::thread> threads;
+    size_t cores = std::thread::hardware_concurrency();
+    if (pip__in_background) cores /= 2;
+    for (size_t i = 1; i < std::min(count, cores); i++) threads.emplace_back(run);
+    run();
+    for (auto& thread : threads) thread.join();
+}
 
 static const char* pip__getenv(const char* name) {
     const char* value = getenv(name);

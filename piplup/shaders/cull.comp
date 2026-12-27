@@ -15,8 +15,10 @@ void add_sphere(mat4 m, vec3 center, float radius, inout vec4 box, inout float n
     mat4 rows = transpose(m);
     vec4 c = m * vec4(center, 1);
     float r2 = radius * radius, near_plane = m[3].z, front = c.w - radius * length(rows[3].xyz);
-    if (front <= near_plane) { nearest = 1e9; return; }     // reaches the camera: cannot be hidden
-    nearest = max(nearest, near_plane / front);
+    bool flat_view = rows[3].xyz == vec3(0);                // no perspective
+    float depth = flat_view ? c.z + radius * length(rows[2].xyz) : front > near_plane ? near_plane / front : 1;
+    if (depth >= 1) { nearest = 1e9; return; }              // reaches the camera: cannot be hidden
+    nearest = max(nearest, depth);
     // The planes through the eye that touch the sphere: (row - t * rows[3]) . center = radius * its length, solved for t.
     float a = c.w * c.w - r2 * dot(rows[3].xyz, rows[3].xyz);
     vec2 b = c.xy * c.w - r2 * vec2(dot(rows[0].xyz, rows[3].xyz), dot(rows[1].xyz, rows[3].xyz));
@@ -46,7 +48,7 @@ float largest_scale(mat4 m) { return sqrt(max(dot(m[0], m[0]), max(dot(m[1], m[1
 // Would an error of so many metres, somewhere in this sphere, show?
 bool shows(float error, vec4 sphere, mat4 place) {
     float scale = largest_scale(place), size = error * scale * scene.lod_scale;
-    if (scene.min_radius > 0) return size > 1;      // a shadow map: the sun is equally far from everything
+    if (scene.ortho_range > 0) return size > 1;     // the sun, and a camera without perspective, see all at one size
     return size > max(distance((place * vec4(sphere.xyz, 1)).xyz, scene.camera.xyz) - sphere.w * scale, scene.near_plane);
 }
 
@@ -80,6 +82,7 @@ void main() {
 
     uint flags = scene.materials.v[instance.material].flags;
     bool two_sided = (flags & TWO_SIDED) != 0;
+    float reach = scene.materials.v[instance.material].reach;
     if (scene.min_radius > 0 && (flags & NO_SHADOW) != 0) return;
     if (scene.in_mirror != 0 && (flags & (MIRROR | NO_REFLECTION)) != 0) return;
 
@@ -96,7 +99,7 @@ void main() {
             mat4 place = instance.transform;
             if (skinned) place = place * scene.bones.v[instance.first_bone + scene.joints.v[cluster.first_joint + p]];
             vec3 center = (place * vec4(cluster.sphere.xyz, 1)).xyz;
-            float radius = cluster.sphere.w * largest_scale(place);
+            float radius = cluster.sphere.w * largest_scale(place) + reach;
             for (int i = 0; i < 5; i++)
                 if (dot(scene.planes[i], vec4(center, 1)) >= -radius) outside &= ~(1u << i);
             small = small && radius < scene.min_radius;
@@ -109,10 +112,12 @@ void main() {
 
         // Every triangle faces away? Done in object space, where the cone stays valid even
         // under non-uniform scale (which side of a plane a point is on survives any transform).
-        // Bones bend the cluster, and with it the cone, so then there is no telling.
-        if (!two_sided && !skinned) {
+        // Bones and shaders that move vertices bend the cluster, and with it the cone, so then there is no telling.
+        if (!two_sided && !skinned && reach == 0) {
             mat3 m = mat3(instance.transform);
-            vec3 to_cluster = cluster.sphere.xyz - inverse(m) * (scene.camera.xyz - instance.transform[3].xyz);
+            vec3 eye = scene.camera.xyz;
+            if (scene.ortho_range > 0 && scene.min_radius == 0) eye -= scene.ray_forward.xyz * 1e4;     // all look the same way
+            vec3 to_cluster = cluster.sphere.xyz - inverse(m) * (eye - instance.transform[3].xyz);
             if (dot(to_cluster, cluster.cone_axis) >= cluster.cone_cutoff * length(to_cluster) + cluster.sphere.w) return;
         }
 
@@ -128,7 +133,7 @@ void main() {
         scene.commands.v[scene.first_command[0] + candidate] = Command(cluster.triangle_count * 3, 1, cluster.first_index, 0, lo);
         return;
     }
-    uint list = (flags & CUTOUT) != 0 ? 3 : two_sided ? 1 : determinant(mat3(instance.transform)) < 0 ? 2 : 0;
+    uint list = instance.flags >> LIST_SHIFT;
     uint slot = scene.first_command[list] + atomicAdd(scene.counts.draws[list], 1);
     atomicAdd(scene.counts.triangles, cluster.triangle_count);
     scene.commands.v[slot] = Command(cluster.triangle_count * 3, 1, cluster.first_index, 0, lo);

@@ -4,6 +4,7 @@
 #include "renderer.hpp"
 #include "draw2d.hpp"
 #include "../loader/png_writer.hpp"
+#include "../audio/audio.hpp"
 
 void   pip_init(const pip_config& config = {});
 bool   pip_frame();                 // shows the last frame, starts the next; false when it's time to quit
@@ -18,6 +19,13 @@ double pip_time();                  // seconds since the first frame
 // and the environment are shared by all windows. Closing the main window ends the program.
 pip_window pip_open_window(const pip_config& config);
 void   pip_use_window(pip_window window);
+// A window that is not on the screen but a texture: for minimaps, security cameras, portals, pictures of items. Draw to it
+// like to any other, before the window that shows it, and close it when done. Its texture is one for materials (give a
+// screen black colour and use .emissive with .emissive_map) and pip_draw_image. Frames that draw nothing to it leave it as it was,
+// so a slow minimap can be drawn every tenth frame. transparent: no sky, and only what is drawn covers what is behind, in
+// pip_draw_image. Each costs as much to draw as a window that large; turn off pip_env() shadows for it if they do not matter.
+pip_window  pip_open_offscreen(int width, int height, bool transparent = false);
+pip_texture pip_window_texture(pip_window window);
 bool   pip_window_open(pip_window window);      // false once the user has closed it
 void   pip_close_window(pip_window window);     // at the next pip_frame
 
@@ -59,6 +67,8 @@ void pip_init(const pip_config& config) {
         pip__app.capture_frame = frame ? strtoull(frame, nullptr, 10) : 60;
     }
     bool capturing = !pip__app.capture.empty();
+    pip__start_cache(config.cache);
+    pip__start_audio(capturing);
     pip__add_window(config);
     pip__gpu_start(capturing, config.vsync && !capturing);
     pip__create_renderer();
@@ -69,6 +79,8 @@ void pip_init(const pip_config& config) {
 
 int pip_shutdown() {
     // The process is ending: the OS and the driver free every handle, we only wait for the GPU.
+    pip__stop_loading();
+    pip__stop_audio();
     pip__gpu_wait_idle();
     if (!pip__app.capture.empty() && pip__gpu_frame_number() <= pip__app.capture_frame)
         pip__error("quit at frame %llu, before PIP_CAPTURE_FRAME=%llu was saved",
@@ -84,11 +96,38 @@ pip_window pip_open_window(const pip_config& config) {
     return { id };
 }
 
+pip_window pip_open_offscreen(int width, int height, bool transparent) {
+    if (!pip__need_init("pip_open_offscreen")) return {};
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) { pip__error("pip_open_offscreen needs a size from 1 to 16384 (got %dx%d)", width, height); return { UINT32_MAX }; }
+    // shortcut: the numbers of closed windows are not used again; do that when games open thousands
+    uint32_t id = (uint32_t)pip__windows.size(), picture = pip__gpu_add_offscreen(id, width, height);
+    if (!picture) return { UINT32_MAX };
+    pip__windows.push_back({ .open = true, .shown = true, .offscreen = true, .transparent = transparent, .picture = picture });
+    pip__r3d.scenes.emplace_back();
+    pip__2d.layers.emplace_back();
+    return { id };
+}
+
+pip_texture pip_window_texture(pip_window window) {
+    if (!pip_window_open(window) || !pip__windows[window.id].picture) { pip__error("pip_window_texture: that window is not from pip_open_offscreen, or closed"); return {}; }
+    pip_texture texture = { pip__texture_slots.handle(pip__windows[window.id].picture) };
+    pip__gpu_window_size(window.id, &texture.width, &texture.height);
+    return texture;
+}
+
+// Everything drawn to it so far can be seen by what is drawn from now on.
+static void pip__finish_offscreen(uint32_t id) {
+    if (!pip__gpu_recording() || id >= pip__windows.size() || !pip__windows[id].offscreen) return;
+    pip__flush_2d(id);
+    pip__gpu_finish_offscreen(id);
+}
+
 bool pip_window_open(pip_window window) { return window.id < pip__windows.size() && pip__windows[window.id].open; }
 
 void pip_use_window(pip_window window) {
     if (window.id >= pip__windows.size()) { pip__error("pip_use_window: that window was never opened"); return; }
     if (!pip_window_open(window)) pip__error("pip_use_window: that window is closed, check pip_window_open first; drawing to it is ignored");
+    if (window.id != pip__current) pip__finish_offscreen(pip__current);
     pip__current = window.id;
 }
 
@@ -98,10 +137,11 @@ void pip_quit() { pip_close_window({}); }
 static void pip__remove_closed_windows() {
     for (uint32_t id = 1; id < pip__windows.size(); id++) {
         if (!pip__windows[id].open || !pip__windows[id].close_requested) continue;
+        if (pip__windows[id].picture) pip__forget_texture(pip__texture_slots.handle(pip__windows[id].picture));
         pip__gpu_remove_window(id);     // waits until the GPU is done with it
         pip__free_scene(pip__r3d.scenes[id]);
         pip__free_layer(pip__2d.layers[id]);
-        pip__platform_destroy_window(id);
+        if (!pip__windows[id].offscreen) pip__platform_destroy_window(id);
         pip__windows[id] = {};
     }
 }
@@ -115,6 +155,7 @@ static void pip__end_frame() {
             pip__error("draws or lights were queued but not rendered: call pip_render(camera) once per frame and window, after queueing them");
         scene.clear();
         pip__flush_2d(id);
+        pip__finish_offscreen(id);
     }
 
     struct Shot { std::string path; int width, height; std::vector<uint8_t> rgb; };
@@ -148,22 +189,26 @@ static void pip__tick() {
     pip__app.started = true;
     pip__app.last_tick = now;
     pip__app.time += pip__app.dt;
+    pip__r3d.time = (float)pip__app.time;
 }
 
 bool pip_frame() {
     if (!pip__need_init("pip_frame")) return false;
     if (pip__gpu_recording()) pip__end_frame();
     pip__current = 0;
+    pip__update_audio();            // before waiting for the screen, so that it is heard as soon as can be
     pip__start_input_frame();
     for (;;) {
         if (pip__windows[0].close_requested) return false;
         pip__remove_closed_windows();
         if (pip__gpu_begin_frame()) break;
+        pip__update_audio(true);
         pip__platform_wait();       // everything is minimised: sleep until something happens
         pip__platform_pump();
     }
     for (pip__scene& scene : pip__r3d.scenes) pip__start_scene_frame(scene);
     pip__tick();
+    pip__stream_models(!pip__app.capture.empty());      // when capturing, the same picture every time
 
     // The captured frame's stats arrive once the GPU has finished it and its slot comes round again.
     if (!pip__app.capture.empty() && pip__gpu_frame_number() == pip__app.capture_frame + PIP__FRAMES) {
@@ -181,7 +226,7 @@ double pip_time()   { return pip__app.time; }
 int    pip_width()  { int width = 0, height = 0; pip__gpu_window_size(pip__current, &width, &height); return width; }
 int    pip_height() { int width = 0, height = 0; pip__gpu_window_size(pip__current, &width, &height); return height; }
 void   pip_set_title(const char* title) {
-    if (pip__need_init("pip_set_title") && pip_window_open({ pip__current })) pip__platform_set_title(pip__current, title);
+    if (pip__need_init("pip_set_title") && pip__window_in_use("pip_set_title")) pip__platform_set_title(pip__current, title);
 }
 void   pip_screenshot(const char* path) { if (pip__need_frame("pip_screenshot")) pip__app.screenshots.push_back({ pip__current, path }); }
 

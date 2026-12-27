@@ -1,4 +1,4 @@
-// piplup - a header-only, GPU-driven graphics engine. Vulkan 1.3, C++20. Runs on Windows;
+// piplup - a header-only, GPU-driven graphics engine, with sound. Vulkan 1.3, C++20. Runs on Windows;
 // Linux and Android need only a platform file (see platform/platform.hpp).
 //
 //   #define PIP_IMPLEMENTATION          // in exactly ONE .cpp; other files just include it
@@ -22,11 +22,19 @@
 // RULES
 //   Y is up, right-handed, 1 unit = 1 metre, angles are radians, matrices are column-major.
 //   Triangles are counter-clockwise seen from outside; back faces are not drawn.
-//   Load meshes and materials once, before the loop; pip_free_ what a level no longer needs. Queue draws and lights every frame,
+//   Load meshes and materials once, before the loop; pip_free_ what a level no longer needs. A mesh that changes as the
+//   game goes on is made with .changing = true: see pip_update_mesh and pip_move_vertices. Queue draws and lights every frame,
 //   then call pip_render once: it draws everything queued and empties the queue.
 //   2D calls (pip_draw_rect, _circle, _line, _image, _text) go on top, in pixels, y down.
 //   Struct arguments: name the fields you want, in declaration order; the rest have defaults.
-//   Handles are typed, and a zero handle ({}) is invalid. Call everything from the main thread.
+//   A camera with .orthographic above 0 has no perspective. pip_world_to_screen and pip_screen_to_ray go between the
+//   world and pixels. pip_capture_mouse is for looking around, pip_set_fullscreen for the whole screen.
+//   pip_env().occlusion_radius darkens creases; .bounce_distance is global illumination (GPUs with ray tracing).
+//   pip_open_offscreen makes a window that is a texture: minimaps, portals, pictures of items (core/app.hpp).
+//   A material can have a shader of your own: see core/shader.hpp.
+//   pip_play makes a sound heard, from a place in the world or straight to the ears (audio/audio.hpp).
+//   Handles are typed, and a zero handle ({}) is invalid, but for three that mean something: the main window, the default
+//   font, no texture. Call everything from the main thread.
 //
 // ERRORS
 //   Misuse never crashes. It prints "piplup error: <what, and how to fix it>" to stderr (each
@@ -37,7 +45,9 @@
 //   PIP_CAPTURE=shot.png     nothing on screen; time steps by exactly 1/60 s; saves one frame of
 //                            the main window, prints its stats, then quits. Turns validation on.
 //   PIP_CAPTURE_FRAME=60     which frame to save (default 60, so pip_time() is 1.0)
+//   PIP_CAPTURE_SOUND=a.wav  with PIP_CAPTURE: also saves all that would have been heard up to then
 //   PIP_VALIDATE=1 / 0       force Vulkan validation on / off; its messages count as errors
+//   PIP_CACHE=0 or a folder  keep nothing on disk, or keep it there
 //   PIP_GPU=intel            use the GPU whose name contains this (default: a discrete one)
 //
 // HOW IT DRAWS
@@ -47,9 +57,11 @@
 //
 //   Every mesh gets levels of detail by itself when it is made (core/mesh.hpp, pip__add_lods), and each cluster picks
 //   its own, so a large mesh is fine nearby and coarse far away. pip_env().lod_error is how many pixels that may be
-//   off by. So load models as detailed as they come; but loose leaves and grass cannot be simplified without going
-//   thin, and stay as they are: give those coarser versions for the distance, as examples/nature.cpp does.
-//   Making the levels takes about 2 seconds per million triangles.
+//   off by. So load models as detailed as they come. Loose leaves and grass get fewer with distance, and those left get wider.
+//   Many thousands of dense plants are still faster with coarser versions of your own far away, as in examples/nature.cpp:
+//   every cluster of every one is tested each frame.
+//   Making the levels takes about 2 seconds per million triangles, but only the first time: the result is kept on disk
+//   (pip_config.cache). pip_load_model can also work in the background, while a loading screen or the game goes on.
 //
 //   In scenes of 8192 clusters or more, those hidden behind something else are dropped too. This is found in two
 //   rounds, against the depth of the last frame and then of this one, so nothing is missing when things move or
@@ -65,8 +77,7 @@
 //   mesh or cloud of particles: cut up see-through things that are large and overlap. The picture stays in linear light
 //   until the end, where shaders/grade.frag tone maps and grades it.
 //
-// NOT HERE YET: global illumination, reflections on curved things, shadows
-//   from point lights, JPEG textures, morph targets.
+// NOT HERE YET: reflections on curved things, JPEG textures, morph targets; for sound see audio/audio.hpp.
 //
 // MODULES, low to high. Each starts with its API; the code follows under PIP_IMPLEMENTATION.
 //   core/math.hpp          vectors, matrices
@@ -76,9 +87,12 @@
 //   loader/png_loader.hpp  pip_load_image
 //   loader/png_writer.hpp  pip_save_image
 //   core/font.hpp          pip_load_font
+//   core/cache.hpp         keeps slow results on disk
 //   backend/backend.hpp    the small GPU interface the modules below are written against
 //   backend/vulkan.hpp       ...on Vulkan
+//   loader/bc7.hpp         texture compression
 //   core/texture.hpp       pip_load_texture, pip_make_texture
+//   core/shader.hpp        looks of your own, in GLSL: pip_load_shader
 //   core/simplify.hpp      fewer triangles for the levels of detail
 //   core/mesh.hpp          meshes, materials
 //   core/renderer.hpp      3D: pip_draw, lights, cameras, environment, pip_render, stats
@@ -86,6 +100,10 @@
 //   core/model.hpp         glTF models with bones and animation, inverse kinematics: pip_load_model, pip_draw_model
 //   core/particles.hpp     smoke, fire, sparks: pip_make_emitter, pip_draw_emitter
 //   core/draw2d.hpp        2D: shapes, images, text
+//   audio/audio.hpp        sound: pip_load_sound, pip_play, pip_audio
+//   audio/mixer.hpp          ...adds it all up
+//   audio/wasapi.hpp         ...on Windows
+//   audio/wav_loader.hpp     ...reads and writes files
 //   core/app.hpp           pip_init, pip_frame, time, multiple windows, screenshots
 //   shaders/               GLSL; build.bat turns it into shaders/shaders.hpp
 
@@ -108,9 +126,12 @@
 #include "loader/png_loader.hpp"
 #include "loader/png_writer.hpp"
 #include "core/font.hpp"
+#include "core/cache.hpp"
+#include "loader/bc7.hpp"
 #include "backend/backend.hpp"
 #include "backend/vulkan.hpp"
 #include "core/texture.hpp"
+#include "core/shader.hpp"
 #include "core/mesh.hpp"
 #include "core/renderer.hpp"
 #include "loader/json.hpp"
@@ -118,6 +139,7 @@
 #include "core/model.hpp"
 #include "core/particles.hpp"
 #include "core/draw2d.hpp"
+#include "audio/audio.hpp"
 #include "core/app.hpp"
 #ifdef _MSC_VER
 #pragma warning(pop)

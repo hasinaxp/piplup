@@ -44,11 +44,24 @@ struct pip_draw_model_desc {
     float      fade      = 1;               // 0 = all of `before`, 1 = all of `now`
     const pip_limb* limbs = nullptr;        // bent in this order, after the animation
     int        limb_count = 0;
+    vec4       custom    = {};              // for a shader of your own: see pip_draw_desc
 };
 
-pip_model pip_load_model(const char* glb_path);             // .glb, or .gltf with its .bin; {} and says why on failure
-void      pip_free_model(pip_model model);                   // and all its meshes, materials and textures
+struct pip_model_options {
+    // Returns at once and loads while the game goes on. Until pip_model_ready says so the model draws nothing, and has no
+    // clips or joints to find. A file that cannot be loaded is reported, and then simply never draws anything.
+    bool background = false;
+    bool compress   = false;                // its textures: see pip_texture_options
+};
+
+pip_model pip_load_model(const char* glb_path, const pip_model_options& options = {});   // .glb, or .gltf with its .bin; {} and says why on failure
+bool      pip_model_ready(pip_model model);                  // false while it loads; true when done, also when that failed
+void      pip_free_model(pip_model model);                   // and all its meshes, materials and textures; also while it loads
 void      pip_draw_model(const pip_draw_model_desc& draw);
+// Its materials are made from the file; this is for changing them, say to give them a shader. Count from 0.
+int       pip_model_material_count(pip_model model);
+pip_material_desc pip_get_model_material(pip_model model, int number);
+void      pip_set_model_material(pip_model model, int number, const pip_material_desc& desc);
 int       pip_find_clip(pip_model model, const char* name); // -1 and lists the names there are when there is no such clip
 float     pip_clip_length(pip_model model, int clip);       // seconds
 int       pip_find_joint(pip_model model, const char* name);    // likewise, for a bone or any other node
@@ -66,8 +79,24 @@ void      pip_plant_feet(pip_draw_model_desc& draw, pip_limb* feet, int count, f
 // ============================================================================
 #if defined(PIP_IMPLEMENTATION) && !defined(PIP_MODEL_IMPL)
 #define PIP_MODEL_IMPL
+#include <condition_variable>
+#include <deque>
+#include <memory>
+
+// A model on its way from the file to the GPU.
+struct pip__model_load {
+    std::string path;
+    pip_model_options options;
+    pip__gltf file;                         // the images of its materials are numbers in `textures`
+    std::vector<pip__baked_texture> textures;
+    std::vector<pip__baked_mesh> meshes;
+    bool failed = false;
+    std::atomic<bool> cancelled = false, baked = false;     // baked: the loading thread is done with all of the above
+    uint32_t model = 0;                     // its number
+};
 
 struct pip__model {
+    std::shared_ptr<pip__model_load> load;  // null = ready
     pip__gltf file;                         // without what went to the GPU
     std::vector<pip_mesh> meshes;           // one per primitive
     std::vector<pip_material> materials;
@@ -82,65 +111,223 @@ static pip__model* pip__get_model(const char* function, pip_model model) {
     return nullptr;
 }
 
-pip_model pip_load_model(const char* path) {
+// The same for calls that need to know what is in the file.
+static pip__model* pip__get_ready_model(const char* function, pip_model handle) {
+    pip__model* model = pip__get_model(function, handle);
+    if (!model || !model->load) return model;
+    pip__error("%s: %s is still loading: wait until pip_model_ready", function, model->load->path.c_str());
+    return nullptr;
+}
+
+// Many programs mark leaves as see-through though every pixel is all there or not there at all. Sorting cannot get
+// the leaves of one tree in order, so such pictures are better cut out.
+static bool pip__is_cutout(const std::vector<uint8_t>& png) {
+    pip_image image = pip_load_image_memory(png.data(), png.size());
+    size_t count = (size_t)image.width * image.height, half = 0, gone = 0;
+    for (size_t i = 0; image.pixels && i < count; i++) { uint8_t a = image.pixels[i * 4 + 3]; half += a > 25 && a < 230; gone += a <= 25; }
+    bool cutout = image.pixels && gone && half * 10 < count - gone;
+    pip_free_image(image);
+    return cutout;
+}
+
+static pip_mesh_desc pip__primitive_desc(const pip__gltf_primitive& p) {
+    return { p.vertices.data(), (uint32_t)p.vertices.size(), p.indices.data(), (uint32_t)p.indices.size() };
+}
+
+// All the slow work. Runs on any thread.
+static void pip__bake_model(pip__model_load& load) {
+    std::string why;
+    pip__gltf& file = load.file;
+    if (!pip__load_gltf(load.path.c_str(), file, why)) {
+        pip__error("could not load the model %s: %s", load.path.c_str(), why.c_str());
+        load.failed = true;
+        return;
+    }
+    std::vector<std::pair<int, bool>> made;         // image, linear: materials often share one
+    auto texture = [&](int index, bool linear) {
+        if (index < 0 || index >= (int)file.images.size() || load.cancelled) return -1;
+        auto found = std::find(made.begin(), made.end(), std::pair{ index, linear });
+        if (found != made.end()) return (int)(found - made.begin());
+        made.push_back({ index, linear });
+        load.textures.push_back(pip__bake_texture(file.images[index], { .linear = linear, .compress = load.options.compress }));
+        if (load.textures.back().bytes.empty()) pip__error("%s: texture %d is not a PNG, so it is left out: export with PNG textures", load.path.c_str(), index);
+        return (int)made.size() - 1;
+    };
+    for (pip__gltf_material& m : file.materials) {
+        if (m.desc.see_through && m.desc.color.a == 255 && m.image >= 0 && m.image < (int)file.images.size() && pip__is_cutout(file.images[m.image])) {
+            m.desc.see_through = false;
+            m.desc.alpha_cutoff = 0.5f;
+        }
+        m.image = texture(m.image, false);
+        m.normal_image = texture(m.normal_image, true);
+        m.surface_image = texture(m.surface_image, true);
+        m.emissive_image = texture(m.emissive_image, false);
+    }
+    for (pip__gltf_primitive& p : file.primitives) {
+        if (load.cancelled) return;
+        load.meshes.push_back(pip__bake_mesh(pip__primitive_desc(p), p.skins.empty() ? nullptr : p.skins.data()));
+    }
+}
+
+// Hands about `budget` bytes of it to the GPU, and takes that off the budget. True when all is there.
+static bool pip__upload_model(pip__model& model, int64_t& budget) {
+    pip__model_load& load = *model.load;
+    while (model.textures.size() < load.textures.size()) {
+        if (budget <= 0) return false;
+        pip__baked_texture& t = load.textures[model.textures.size()];
+        budget -= t.bytes.size();
+        model.textures.push_back(t.bytes.empty() ? pip_texture{} : pip__upload_texture(t.bytes.data(), t.width, t.height, t.levels, t.options));
+        t = {};
+    }
+    while (model.meshes.size() < load.meshes.size()) {
+        if (budget <= 0) return false;
+        size_t i = model.meshes.size();
+        pip__gltf_primitive& p = load.file.primitives[i];
+        budget -= p.vertices.size() * sizeof(pip_vertex) + load.meshes[i].indices.size() * sizeof(uint32_t);
+        model.meshes.push_back(pip__upload_mesh(pip__primitive_desc(p), p.skins.empty() ? nullptr : p.skins.data(), load.meshes[i]));
+        load.meshes[i] = {};
+        p = { .material = p.material };
+    }
+    for (pip__gltf_material& m : load.file.materials) {
+        auto texture = [&](int index) { return index < 0 ? pip_texture{} : model.textures[index]; };
+        m.desc.texture = texture(m.image);
+        m.desc.normal_map = texture(m.normal_image);
+        m.desc.surface_map = texture(m.surface_image);
+        m.desc.emissive_map = texture(m.emissive_image);
+        model.materials.push_back(pip_make_material(m.desc));
+    }
+    load.file.images.clear();
+    model.file = std::move(load.file);
+    model.load = nullptr;
+    return true;
+}
+
+// The loading thread takes one model after the other; each uses several cores. It lives as long as the program, so this is
+// never destroyed: a program that just calls exit must not have to wait for it.
+struct pip__loader_state {
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<std::shared_ptr<pip__model_load>> waiting;
+    std::vector<std::shared_ptr<pip__model_load>> on_the_way;       // main thread only: all that are not in place yet
+    bool running = false, busy = false, quit = false;
+};
+static pip__loader_state& pip__loader = *new pip__loader_state;
+
+static void pip__loading_thread() {
+    pip__in_background = true;
+    std::unique_lock<std::mutex> hold(pip__loader.lock);
+    for (;;) {
+        pip__loader.busy = false;
+        pip__loader.changed.notify_all();
+        pip__loader.changed.wait(hold, [] { return pip__loader.quit || !pip__loader.waiting.empty(); });
+        if (pip__loader.quit) return;
+        std::shared_ptr<pip__model_load> load = pip__loader.waiting.front();
+        pip__loader.waiting.pop_front();
+        pip__loader.busy = true;
+        hold.unlock();
+        if (!load->cancelled) pip__bake_model(*load);
+        load->baked = true;
+        load = nullptr;
+        hold.lock();
+    }
+}
+
+// Every frame: puts what has been loaded in place, a bit at a time so that no frame takes long. With `wait` all of it, now.
+static void pip__stream_models(bool wait) {
+    auto& list = pip__loader.on_the_way;
+    if (list.empty()) return;
+    if (wait) {
+        std::unique_lock<std::mutex> hold(pip__loader.lock);
+        pip__loader.changed.wait(hold, [] { return pip__loader.waiting.empty() && !pip__loader.busy; });
+    }
+    int64_t budget = wait ? INT64_MAX : 16 << 20;
+    for (size_t i = 0; i < list.size() && budget > 0;) {
+        pip__model_load& load = *list[i];
+        if (!load.cancelled) {
+            if (!load.baked) { i++; continue; }
+            pip__model& model = pip__models[load.model];
+            if (load.failed) model.load = nullptr;
+            else if (!pip__upload_model(model, budget)) return;
+        }
+        list.erase(list.begin() + i);
+    }
+}
+
+static void pip__stop_loading() {
+    for (auto& load : pip__loader.on_the_way) load->cancelled = true;
+    std::unique_lock<std::mutex> hold(pip__loader.lock);
+    pip__loader.quit = true;
+    pip__loader.changed.notify_all();
+    if (pip__loader.running) pip__loader.changed.wait(hold, [] { return !pip__loader.busy; });
+}
+
+pip_model pip_load_model(const char* path, const pip_model_options& options) {
     if (!pip__need_init("pip_load_model")) return {};
     pip__model model;
-    std::string why;
-    if (!pip__load_gltf(path, model.file, why)) { pip__error("could not load the model %s: %s", path, why.c_str()); return {}; }
-
-    // Many programs mark leaves as see-through though every pixel is all there or not there at all. Sorting cannot get
-    // the leaves of one tree in order, so such pictures are better cut out.
-    auto is_cutout = [&](int index) {
-        if (index < 0 || index >= (int)model.file.images.size()) return false;
-        pip_image image = pip_load_image_memory(model.file.images[index].data(), model.file.images[index].size());
-        size_t count = (size_t)image.width * image.height, half = 0, gone = 0;
-        for (size_t i = 0; image.pixels && i < count; i++) { uint8_t a = image.pixels[i * 4 + 3]; half += a > 25 && a < 230; gone += a <= 25; }
-        bool cutout = image.pixels && gone && half * 10 < count - gone;
-        pip_free_image(image);
-        return cutout;
-    };
-    auto texture = [&](int index, bool linear) -> pip_texture {
-        if (index < 0 || index >= (int)model.file.images.size()) return {};
-        pip_image image = pip_load_image_memory(model.file.images[index].data(), model.file.images[index].size());
-        if (!image.pixels) { pip__error("%s: texture %d is not a PNG, so it is left out: export with PNG textures", path, index); return {}; }
-        pip_texture made = pip_make_texture(image.pixels, image.width, image.height, { .linear = linear });
-        pip_free_image(image);
-        if (made.id) model.textures.push_back(made);
-        return made;
-    };
-    // shortcut: materials that share an image each upload their own copy; share them when a model with many comes along
-    for (pip__gltf_material& material : model.file.materials) {
-        if (material.desc.see_through && material.desc.color.a == 255 && is_cutout(material.image)) { material.desc.see_through = false; material.desc.alpha_cutoff = 0.5f; }
-        material.desc.texture = texture(material.image, false);
-        material.desc.normal_map = texture(material.normal_image, true);
-        material.desc.surface_map = texture(material.surface_image, true);
-        material.desc.emissive_map = texture(material.emissive_image, false);
-        model.materials.push_back(pip_make_material(material.desc));
+    model.load = std::make_shared<pip__model_load>();
+    model.load->path = path;
+    model.load->options = options;
+    if (!options.background) {
+        pip__bake_model(*model.load);
+        int64_t all = INT64_MAX;
+        if (model.load->failed) return {};
+        pip__upload_model(model, all);
     }
-    for (pip__gltf_primitive& p : model.file.primitives)
-        model.meshes.push_back(pip__make_mesh({ p.vertices.data(), (uint32_t)p.vertices.size(), p.indices.data(), (uint32_t)p.indices.size() },
-                                              p.skins.empty() ? nullptr : p.skins.data()));
-    for (pip__gltf_primitive& p : model.file.primitives) p = { .material = p.material };
-    model.file.images.clear();
     uint32_t handle = pip__model_slots.take(), number = pip__slots::index(handle);
     if (number == pip__models.size()) pip__models.emplace_back();
     pip__models[number] = std::move(model);
+    if (options.background) {
+        std::shared_ptr<pip__model_load> load = pip__models[number].load;
+        load->model = number;
+        pip__loader.on_the_way.push_back(load);
+        std::lock_guard<std::mutex> hold(pip__loader.lock);
+        pip__loader.waiting.push_back(load);
+        if (!pip__loader.running) { pip__loader.running = true; std::thread(pip__loading_thread).detach(); }
+        pip__loader.changed.notify_all();
+    }
     return { handle };
+}
+
+bool pip_model_ready(pip_model handle) {
+    pip__model* model = pip__get_model("pip_model_ready", handle);
+    return !model || !model->load;
 }
 
 void pip_free_model(pip_model handle) {
     pip__model* model = pip__get_model("pip_free_model", handle);
     if (!model) return;
+    if (model->load) model->load->cancelled = true;
     for (pip_mesh mesh : model->meshes) if (mesh.id) pip_free_mesh(mesh);
     for (pip_material material : model->materials) pip_free_material(material);
-    for (pip_texture texture : model->textures) pip_free_texture(texture);
+    for (pip_texture texture : model->textures) if (texture.id) pip_free_texture(texture);
     *model = {};
     pip__model_slots.end(handle.id);
     pip__model_slots.reuse(handle.id);
 }
 
+int pip_model_material_count(pip_model handle) {
+    pip__model* model = pip__get_ready_model("pip_model_material_count", handle);
+    return model ? (int)model->materials.size() : 0;
+}
+static pip__model* pip__model_with_material(const char* function, pip_model handle, int number) {
+    pip__model* model = pip__get_ready_model(function, handle);
+    if (!model || (number >= 0 && number < (int)model->materials.size())) return model;
+    pip__error("%s: there is no material %d, the model has %zu", function, number, model->materials.size());
+    return nullptr;
+}
+pip_material_desc pip_get_model_material(pip_model handle, int number) {
+    pip__model* model = pip__model_with_material("pip_get_model_material", handle, number);
+    return model ? model->file.materials[number].desc : pip_material_desc{};
+}
+void pip_set_model_material(pip_model handle, int number, const pip_material_desc& desc) {
+    pip__model* model = pip__model_with_material("pip_set_model_material", handle, number);
+    if (!model) return;
+    model->file.materials[number].desc = desc;
+    pip_set_material(model->materials[number], desc);
+}
+
 int pip_find_clip(pip_model handle, const char* name) {
-    pip__model* model = pip__get_model("pip_find_clip", handle);
+    pip__model* model = pip__get_ready_model("pip_find_clip", handle);
     if (!model) return -1;
     std::string names;
     for (size_t i = 0; i < model->file.clips.size(); i++) {
@@ -152,7 +339,7 @@ int pip_find_clip(pip_model handle, const char* name) {
 }
 
 float pip_clip_length(pip_model handle, int clip) {
-    pip__model* model = pip__get_model("pip_clip_length", handle);
+    pip__model* model = pip__get_ready_model("pip_clip_length", handle);
     return model && clip >= 0 && clip < (int)model->file.clips.size() ? model->file.clips[clip].length : 0;
 }
 
@@ -268,7 +455,7 @@ static bool pip__good_limb(const pip__gltf& file, const pip_limb& limb) {
 // Checks a draw and works out where all its nodes are, in the model's space.
 static pip__model* pip__pose_model(const char* function, const pip_draw_model_desc& draw, std::vector<mat4>& nodes) {
     pip__model* model = pip__get_model(function, draw.model);
-    if (!model) return nullptr;
+    if (!model || model->load) return nullptr;      // what is still loading is left out quietly
     const pip__gltf& file = model->file;
     for (int clip : { draw.now.clip, draw.before.clip })
         if (clip >= (int)file.clips.size()) { pip__error("%s: clip %d, but the model has %zu", function, clip, file.clips.size()); return nullptr; }
@@ -281,7 +468,7 @@ static pip__model* pip__pose_model(const char* function, const pip_draw_model_de
 }
 
 int pip_find_joint(pip_model handle, const char* name) {
-    pip__model* model = pip__get_model("pip_find_joint", handle);
+    pip__model* model = pip__get_ready_model("pip_find_joint", handle);
     if (!model) return -1;
     std::string names;
     for (size_t i = 0; i < model->file.nodes.size(); i++) {
@@ -362,7 +549,7 @@ void pip_draw_model(const pip_draw_model_desc& draw) {
         int material = file.primitives[part.primitive].material;
         mat4 transform = part.skin < 0 ? mat4_mul(draw.transform, nodes[part.node]) : draw.transform;     // bones already hold all the rest
         pip__queue("pip_draw_model", model->meshes[part.primitive], material >= 0 && material < (int)model->materials.size() ? model->materials[material] : pip_material{},
-                   &transform, 1, draw.tint, part.skin < 0 ? 0 : first_bones[part.skin]);
+                   &transform, 1, draw.tint, part.skin < 0 ? 0 : first_bones[part.skin], draw.custom);
     }
 }
 

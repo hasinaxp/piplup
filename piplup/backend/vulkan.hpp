@@ -35,6 +35,9 @@ struct pip__surface {
     int            mirror_width, mirror_height;
     uint32_t       image;
     bool           active, drawn;           // this frame: does it take part, has anything been drawn
+    // Offscreen: no swapchain; its only image belongs to this texture, and views[0] is the first level of that.
+    uint32_t       picture;                 // 0 = an ordinary window
+    bool           readable;                // finished: shaders can read it, until something more is drawn
 };
 
 // What every in-flight frame owns. Safe to touch again once its fence has signalled.
@@ -48,6 +51,15 @@ struct pip__frame_slot {
     struct stage { uint32_t window; pip__stage_id id; float milliseconds; };
     std::vector<stage> finished_stages;
     std::vector<stage> stages;              // in the order recorded; timestamp i + 1 is the end of stages[i]
+};
+
+struct pip__upload_batch {
+    VkCommandBuffer cmd;
+    std::vector<pip__buffer> garbage;       // to destroy when it is done
+    std::vector<pip__buffer> pieces;        // the memory that data waits in; used again
+    uint64_t buffer;                        // the piece of memory being filled
+    uint8_t* mapped;
+    uint64_t used, size, total;
 };
 
 static struct {
@@ -66,7 +78,10 @@ static struct {
     std::vector<uint32_t> unused_textures;  // ids that are free again
     VkSampler samplers[4];                  // pixelated + 2 * clamp
     std::vector<pip__surface> surfaces;     // index = window id
+    pip__upload_batch uploads;
+    std::vector<pip__buffer> spare_pieces;
     pip__frame_slot slots[PIP__FRAMES];
+    bool can_compress;                      // BC7 textures
     uint64_t frame_number;
     bool recording;
     std::vector<std::pair<uint32_t, std::vector<uint8_t>*>> captures;
@@ -79,7 +94,6 @@ static bool     pip__gpu_recording()    { return pip__vk.recording; }
 static uint32_t pip__gpu_slot()         { return pip__vk.frame_number % PIP__FRAMES; }
 static uint64_t pip__gpu_frame_number() { return pip__vk.frame_number; }
 static float    pip__gpu_milliseconds() { return pip__frame().milliseconds; }
-static void     pip__gpu_when_done(std::function<void()> task) { pip__frame().when_done.push_back(std::move(task)); }
 static void     pip__gpu_wait_idle()    { if (pip__vk.device) vkDeviceWaitIdle(pip__vk.device); }
 static bool     pip__gpu_window_active(uint32_t id) { return id < pip__vk.surfaces.size() && pip__vk.surfaces[id].active; }
 static void     pip__gpu_window_size(uint32_t id, int* width, int* height) {
@@ -87,6 +101,9 @@ static void     pip__gpu_window_size(uint32_t id, int* width, int* height) {
     *width = pip__vk.surfaces[id].width;
     *height = pip__vk.surfaces[id].height;
 }
+
+static void pip__memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 before, VkAccessFlags2 wrote, VkPipelineStageFlags2 after, VkAccessFlags2 access);
+#include "vulkan_rays.hpp"
 
 // ---- memory ----
 static uint32_t pip__memory_type(uint32_t allowed, VkMemoryPropertyFlags flags) {
@@ -116,6 +133,7 @@ static pip__buffer pip__gpu_create_buffer(uint64_t capacity, pip__memory memory)
     VkBufferCreateInfo info{ .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = capacity,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT };
+    if (pip__rays.usable) info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
     VkBuffer handle;
     PIP__VK(vkCreateBuffer(pip__vk.device, &info, nullptr, &handle));
     VkMemoryRequirements need;
@@ -146,9 +164,9 @@ static void pip__gpu_reserve(pip__buffer& b, uint64_t capacity, pip__memory memo
     b = pip__gpu_create_buffer(capacity + capacity / 2, memory);
 }
 
-static VkImageView pip__create_view(VkImage image, VkFormat format, VkImageAspectFlags aspect) {
+static VkImageView pip__create_view(VkImage image, VkFormat format, VkImageAspectFlags aspect, uint32_t levels = VK_REMAINING_MIP_LEVELS) {
     VkImageViewCreateInfo info{ .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                .format = format, .subresourceRange = { aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1 } };
+                                .format = format, .subresourceRange = { aspect, 0, levels, 0, 1 } };
     VkImageView view;
     PIP__VK(vkCreateImageView(pip__vk.device, &info, nullptr, &view));
     return view;
@@ -204,12 +222,12 @@ static void pip__gpu_sync(uint32_t written_by, uint32_t used_by) {
     if (used_by & PIP__USE_COMPUTE)    after |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     if (used_by & PIP__USE_INDIRECT)   after |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     if (used_by & PIP__USE_VERTEX)     after |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    if (used_by & PIP__USE_FRAGMENT)   after |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     if (used_by & PIP__USE_CPU)        after |= VK_PIPELINE_STAGE_2_HOST_BIT;
     pip__memory_barrier(pip__frame().cmd, before, VK_ACCESS_2_MEMORY_WRITE_BIT, after, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
 }
 
-// ---- uploads: commands that run now, outside any frame ----
-// shortcut: waits for the GPU on every call, fine while loading; batch uploads before streaming assets mid-game.
+// ---- uploads ----
 static VkCommandBuffer pip__create_cmd() {
     VkCommandBufferAllocateInfo info{ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pip__vk.pool,
                                       .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -222,51 +240,93 @@ static void pip__begin_cmd(VkCommandBuffer cmd) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     PIP__VK(vkBeginCommandBuffer(cmd, &info));
 }
-static VkCommandBuffer pip__begin_upload() {
-    VkCommandBuffer cmd = pip__create_cmd();
-    pip__begin_cmd(cmd);
-    return cmd;
+
+#define PIP__UPLOAD_PIECE (16ull << 20)
+
+// Uploads collect in a command buffer of their own, which goes to the GPU right before the frame's. So they are done when
+// the frame draws, and the CPU never waits for them.
+static VkCommandBuffer pip__upload_cmd() {
+    if (!pip__vk.uploads.cmd) pip__begin_cmd(pip__vk.uploads.cmd = pip__create_cmd());
+    return pip__vk.uploads.cmd;
 }
-static void pip__end_upload(VkCommandBuffer cmd) {
-    PIP__VK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo submit{ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+static void pip__free_uploads(pip__upload_batch& batch) {       // once the GPU is done with it
+    for (auto& buffer : batch.garbage) pip__gpu_destroy_buffer(buffer);
+    for (auto& piece : batch.pieces) {
+        if (piece.capacity == PIP__UPLOAD_PIECE && pip__vk.spare_pieces.size() < 4) pip__vk.spare_pieces.push_back(piece);
+        else pip__gpu_destroy_buffer(piece);
+    }
+    vkFreeCommandBuffers(pip__vk.device, pip__vk.pool, 1, &batch.cmd);
+    batch = {};
+}
+// Sends them now, and waits.
+static void pip__finish_uploads() {
+    pip__upload_batch& batch = pip__vk.uploads;
+    if (!batch.cmd) return;
+    PIP__VK(vkEndCommandBuffer(batch.cmd));
+    VkSubmitInfo submit{ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &batch.cmd };
     PIP__VK(vkQueueSubmit(pip__vk.queue, 1, &submit, nullptr));
     PIP__VK(vkQueueWaitIdle(pip__vk.queue));
-    vkFreeCommandBuffers(pip__vk.device, pip__vk.pool, 1, &cmd);
+    pip__free_uploads(batch);
 }
-static pip__buffer pip__staging(const void* data, uint64_t bytes) {
-    pip__buffer b = pip__gpu_create_buffer(bytes, PIP__CPU_WRITES);
-    memcpy(b.mapped, data, (size_t)bytes);
-    return b;
+static void pip__gpu_when_done(std::function<void()> task) {
+    if (!pip__vk.recording) pip__finish_uploads();      // between frames the task runs before these would be sent
+    pip__frame().when_done.push_back(std::move(task));
+}
+
+// Copies data to where the GPU can fetch it from. Call pip__upload_cmd after this, not before.
+struct pip__staged { VkBuffer buffer; uint64_t offset; };
+static pip__staged pip__stage_data(const void* data, uint64_t bytes) {
+    const uint64_t MOST = 256 << 20;
+    pip__upload_batch& batch = pip__vk.uploads;
+    if (batch.total > MOST) pip__finish_uploads();      // a whole level at once: keep the memory within bounds
+    if (!batch.mapped || batch.used + bytes > batch.size) {
+        pip__buffer piece;
+        if (bytes <= PIP__UPLOAD_PIECE && !pip__vk.spare_pieces.empty()) { piece = pip__vk.spare_pieces.back(); pip__vk.spare_pieces.pop_back(); }
+        else piece = pip__gpu_create_buffer(std::max<uint64_t>(PIP__UPLOAD_PIECE, bytes), PIP__CPU_WRITES);
+        batch.pieces.push_back(piece);
+        batch.buffer = piece.handle;
+        batch.mapped = (uint8_t*)piece.mapped;
+        batch.size = piece.capacity;
+        batch.used = 0;
+        batch.total += piece.capacity;
+        pip__upload_cmd();
+    }
+    pip__staged staged{ (VkBuffer)batch.buffer, batch.used };
+    memcpy(batch.mapped + batch.used, data, (size_t)bytes);
+    batch.used = (batch.used + bytes + 15) & ~15ull;    // 16: what a compressed block needs
+    return staged;
 }
 
 static void pip__gpu_write(pip__buffer& b, uint64_t offset, const void* data, uint64_t bytes) {
-    pip__buffer staging = pip__staging(data, bytes);
-    VkCommandBuffer cmd = pip__begin_upload();
+    if (!bytes) return;
+    pip__staged staged = pip__stage_data(data, bytes);
+    VkCommandBuffer cmd = pip__upload_cmd();
+    const auto COPY = VK_PIPELINE_STAGE_2_COPY_BIT, ALL = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    const auto READ_WRITE = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     if (offset + bytes > b.capacity) {
         pip__buffer bigger = pip__gpu_create_buffer(std::max(b.capacity * 2, offset + bytes), PIP__GPU_ONLY);
         bigger.size = b.size;
         if (b.size) {
             VkBufferCopy all{ 0, 0, b.size };
             vkCmdCopyBuffer(cmd, (VkBuffer)b.handle, (VkBuffer)bigger.handle, 1, &all);
+            pip__memory_barrier(cmd, COPY, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, READ_WRITE);
         }
-        if (b.handle) pip__gpu_when_done([old = b]() mutable { pip__gpu_destroy_buffer(old); });
+        // Commands recorded earlier in this frame still read the old one, and uploads can be sent before those.
+        if (b.handle && pip__vk.recording) pip__gpu_when_done([old = b]() mutable { pip__gpu_destroy_buffer(old); });
+        else if (b.handle) pip__vk.uploads.garbage.push_back(b);
         b = bigger;
     }
-    VkBufferCopy copy{ 0, offset, bytes };
-    vkCmdCopyBuffer(cmd, (VkBuffer)staging.handle, (VkBuffer)b.handle, 1, &copy);
-    pip__memory_barrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
-    pip__end_upload(cmd);
-    pip__gpu_destroy_buffer(staging);
+    VkBufferCopy copy{ staged.offset, offset, bytes };
+    vkCmdCopyBuffer(cmd, staged.buffer, (VkBuffer)b.handle, 1, &copy);
+    pip__memory_barrier(cmd, COPY, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL, READ_WRITE);
     b.size = std::max(b.size, offset + bytes);
 }
 
 // ---- textures ----
-static void pip__copy_to_image(VkCommandBuffer cmd, const pip__buffer& pixels, VkImage image, int width, int top, int rows) {
-    VkBufferImageCopy copy{ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { 0, top, 0 },
+static void pip__copy_to_image(VkCommandBuffer cmd, const pip__staged& pixels, VkImage image, int width, int top, int rows) {
+    VkBufferImageCopy copy{ .bufferOffset = pixels.offset, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageOffset = { 0, top, 0 },
                             .imageExtent = { (uint32_t)width, (uint32_t)rows, 1 } };
-    vkCmdCopyBufferToImage(cmd, (VkBuffer)pixels.handle, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    vkCmdCopyBufferToImage(cmd, pixels.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 }
 
 static VkSampler pip__sampler(bool pixelated, bool clamp) {
@@ -312,6 +372,28 @@ static void pip__put_in_table(uint32_t id, VkSampler sampler, const pip__image& 
     pip__vk.textures[id] = image;
 }
 
+// Fills all levels from the first: each is the one before at half size. They must be ready to be copied to, and end up readable.
+static void pip__make_mips(VkCommandBuffer cmd, VkImage image, int width, int height, uint32_t mips) {
+    const auto COPY = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    const auto WRITE = VK_ACCESS_2_TRANSFER_WRITE_BIT, READ = VK_ACCESS_2_TRANSFER_READ_BIT;
+    for (uint32_t mip = 0; mip < mips; mip++) {
+        bool last = mip + 1 == mips;
+        if (!last) {
+            pip__image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, COPY, WRITE, COPY, READ, mip);
+            VkImageBlit blit{ .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip + 1, 0, 1 } };
+            blit.srcOffsets[1] = { std::max(width >> mip, 1), std::max(height >> mip, 1), 1 };
+            blit.dstOffsets[1] = { std::max(width >> (mip + 1), 1), std::max(height >> (mip + 1), 1), 1 };
+            vkCmdBlitImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &blit, VK_FILTER_LINEAR);
+        }
+        pip__image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT,
+                           last ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, COPY, last ? WRITE : READ,
+                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, mip);
+    }
+}
+
 static uint32_t pip__gpu_create_texture(const void* pixels, int width, int height, pip__texture_format f) {
     uint32_t id = pip__take_texture_id();
     if (id == UINT32_MAX) return 0;
@@ -321,32 +403,38 @@ static uint32_t pip__gpu_create_texture(const void* pixels, int width, int heigh
     pip__image image = pip__create_image(format, width, height, mips, VK_SAMPLE_COUNT_1_BIT,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
-    pip__buffer staging = pip__staging(pixels, (uint64_t)width * height * (f.one_channel ? 1 : 4));
-    VkCommandBuffer cmd = pip__begin_upload();
-    const auto COPY = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-    const auto WRITE = VK_ACCESS_2_TRANSFER_WRITE_BIT, READ = VK_ACCESS_2_TRANSFER_READ_BIT;
+    pip__staged staging = pip__stage_data(pixels, (uint64_t)width * height * (f.one_channel ? 1 : 4));
+    VkCommandBuffer cmd = pip__upload_cmd();
     pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_NONE, 0, COPY, WRITE, 0, mips);
+                       VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, mips);
     pip__copy_to_image(cmd, staging, image.handle, width, 0, height);
-    for (uint32_t mip = 0; mip < mips; mip++) {     // each level is the one before at half size
-        bool last = mip + 1 == mips;
-        if (!last) {
-            pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, COPY, WRITE, COPY, READ, mip);
-            VkImageBlit blit{ .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip + 1, 0, 1 } };
-            blit.srcOffsets[1] = { std::max(width >> mip, 1), std::max(height >> mip, 1), 1 };
-            blit.dstOffsets[1] = { std::max(width >> (mip + 1), 1), std::max(height >> (mip + 1), 1), 1 };
-            vkCmdBlitImage(cmd, image.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &blit, VK_FILTER_LINEAR);
-        }
-        pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT,
-                           last ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, COPY, last ? WRITE : READ,
-                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, mip);
-    }
-    pip__end_upload(cmd);
-    pip__gpu_destroy_buffer(staging);
+    pip__make_mips(cmd, image.handle, width, height, mips);
 
+    pip__put_in_table(id, pip__sampler(f.pixelated, f.clamp), image);
+    return id;
+}
+
+static bool pip__gpu_can_compress() { return pip__vk.can_compress; }
+static uint32_t pip__gpu_create_bc7_texture(const void* blocks, int width, int height, int levels, pip__texture_format f) {
+    uint32_t id = pip__take_texture_id();
+    if (id == UINT32_MAX) return 0;
+    pip__image image = pip__create_image(f.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK, width, height, levels, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    std::vector<VkBufferImageCopy> copies;
+    uint64_t bytes = 0;
+    for (int level = 0; level < levels; level++) {
+        uint32_t w = std::max(width >> level, 1), h = std::max(height >> level, 1);
+        copies.push_back({ .bufferOffset = bytes, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, 0, 1 }, .imageExtent = { w, h, 1 } });
+        bytes += (uint64_t)((w + 3) / 4) * ((h + 3) / 4) * 16;
+    }
+    pip__staged staging = pip__stage_data(blocks, bytes);
+    for (auto& copy : copies) copy.bufferOffset += staging.offset;
+    VkCommandBuffer cmd = pip__upload_cmd();
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, levels);
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies.data());
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0, levels);
     pip__put_in_table(id, pip__sampler(f.pixelated, f.clamp), image);
     return id;
 }
@@ -362,6 +450,29 @@ static uint32_t pip__gpu_create_depth_texture(int size) {
     PIP__VK(vkCreateSampler(pip__vk.device, &info, nullptr, &sampler));
     pip__put_in_table(id, sampler, image);
     return id;
+}
+
+static uint32_t pip__gpu_create_light_texture(int width, int height, int channels) {
+    uint32_t id = pip__take_texture_id();
+    if (id == UINT32_MAX) return 0;
+    pip__image image = pip__create_image(channels == 4 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R16G16_SFLOAT, width, height, 1, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    pip__image_barrier(pip__upload_cmd(), image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    pip__put_in_table(id, pip__sampler(false, true), image);
+    return id;
+}
+static void pip__gpu_copy_to_texture(const pip__buffer& from, uint32_t texture, uint32_t texel_bytes, uint32_t top, uint32_t rows) {
+    const pip__image& image = pip__vk.textures[texture];
+    VkCommandBuffer cmd = pip__frame().cmd;
+    const auto READERS = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       READERS, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy copy{ .bufferOffset = (uint64_t)top * image.width * texel_bytes, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                            .imageOffset = { 0, (int)top, 0 }, .imageExtent = { (uint32_t)image.width, rows, 1 } };
+    vkCmdCopyBufferToImage(cmd, (VkBuffer)from.handle, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, READERS, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
 static void pip__destroy_mirror(pip__surface& s) {
@@ -408,17 +519,15 @@ static uint32_t pip__gpu_reflection_texture(uint32_t window) {
 }
 
 static void pip__gpu_update_texture_rows(uint32_t id, const void* pixels, int width, int top, int rows) {
-    pip__buffer staging = pip__staging((const uint8_t*)pixels + (size_t)top * width, (uint64_t)width * rows);
+    pip__staged staging = pip__stage_data((const uint8_t*)pixels + (size_t)top * width, (uint64_t)width * rows);
     VkImage image = pip__vk.textures[id].handle;
-    VkCommandBuffer cmd = pip__begin_upload();
+    VkCommandBuffer cmd = pip__upload_cmd();
     const auto FRAGMENT = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, COPY = VK_PIPELINE_STAGE_2_COPY_BIT;
     pip__image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        FRAGMENT, 0, COPY, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     pip__copy_to_image(cmd, staging, image, width, top, rows);
     pip__image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        COPY, VK_ACCESS_2_TRANSFER_WRITE_BIT, FRAGMENT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    pip__end_upload(cmd);
-    pip__gpu_destroy_buffer(staging);
 }
 
 // ---- pipelines ----
@@ -438,12 +547,13 @@ static pip__pipeline pip__gpu_compute_pipeline(const uint32_t* spirv, size_t byt
     return { (uint64_t)pipeline };
 }
 
-static pip__pipeline pip__gpu_graphics_pipeline(const uint32_t* vertex, size_t vertex_bytes, const uint32_t* fragment, size_t fragment_bytes, pip__pass pass, pip__look look) {
+static pip__pipeline pip__gpu_graphics_pipeline(const uint32_t* vertex, size_t vertex_bytes, const uint32_t* fragment, size_t fragment_bytes, pip__pass pass, pip__look look, bool extras) {
     bool overlay = pass == PIP__PASS_OVERLAY, shadow = pass == PIP__PASS_SHADOW, flat = overlay || pass == PIP__PASS_TEXTURE;     // flat: no depth
     std::vector<VkPipelineShaderStageCreateInfo> stages = { pip__stage(VK_SHADER_STAGE_VERTEX_BIT, vertex, vertex_bytes) };
     if (fragment) stages.push_back(pip__stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment, fragment_bytes));
-    VkSpecializationMapEntry constant{ 0, 0, sizeof look };
-    VkSpecializationInfo constants{ 1, &constant, sizeof look, &look };
+    const uint32_t values[] = { (uint32_t)look, extras };
+    const VkSpecializationMapEntry entries[] = { { 0, 0, 4 }, { 1, 4, 4 } };
+    VkSpecializationInfo constants{ 2, entries, sizeof values, values };
     if (fragment) stages.back().pSpecializationInfo = &constants;
     VkPipelineVertexInputStateCreateInfo input{ .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo assembly{ .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -477,6 +587,11 @@ static pip__pipeline pip__gpu_graphics_pipeline(const uint32_t* vertex, size_t v
     PIP__VK(vkCreateGraphicsPipelines(pip__vk.device, nullptr, 1, &info, nullptr, &pipeline));
     for (auto& stage : stages) vkDestroyShaderModule(pip__vk.device, stage.module, nullptr);
     return { (uint64_t)pipeline };
+}
+
+static void pip__gpu_destroy_pipeline(pip__pipeline& pipeline) {
+    vkDestroyPipeline(pip__vk.device, (VkPipeline)pipeline.handle, nullptr);
+    pipeline = {};
 }
 
 // ---- start-up ----
@@ -608,13 +723,24 @@ static void pip__create_device() {
                                           .descriptorBindingPartiallyBound = true, .runtimeDescriptorArray = true,
                                           .bufferDeviceAddress = true };
     VkPhysicalDeviceFeatures basic{ .fullDrawIndexUint32 = true, .multiDrawIndirect = true, .drawIndirectFirstInstance = true,
-                                    .samplerAnisotropy = has_all.features.samplerAnisotropy, .shaderClipDistance = true };
-    const char* extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+                                    .samplerAnisotropy = has_all.features.samplerAnisotropy, .textureCompressionBC = has_all.features.textureCompressionBC, .shaderClipDistance = true };
+    pip__vk.can_compress = has_all.features.textureCompressionBC;
+    std::vector<const char*> extensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = true };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR ray_shapes{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &ray_query, .accelerationStructure = true };
+    pip__rays.usable = pip__find_rays();
+    if (pip__rays.usable) {
+        extensions.insert(extensions.end(), std::begin(pip__ray_extensions), std::end(pip__ray_extensions));
+        v13.pNext = &ray_shapes;
+    }
     VkDeviceCreateInfo info{ .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &v12,
-                             .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue, .enabledExtensionCount = 1,
-                             .ppEnabledExtensionNames = &extension, .pEnabledFeatures = &basic };
+                             .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue, .enabledExtensionCount = (uint32_t)extensions.size(),
+                             .ppEnabledExtensionNames = extensions.data(), .pEnabledFeatures = &basic };
     PIP__VK(vkCreateDevice(pip__vk.physical, &info, nullptr, &pip__vk.device));
     vkGetDeviceQueue(pip__vk.device, pip__vk.queue_family, 0, &pip__vk.queue);
+#define PIP__LOAD(name) pip__rays.name = (PFN_##name)vkGetDeviceProcAddr(pip__vk.device, #name);
+    if (pip__rays.usable) { PIP__RAY_FUNCTIONS(PIP__LOAD) }
+#undef PIP__LOAD
 
     VkCommandPoolCreateInfo pool{ .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = pip__vk.queue_family };
@@ -668,10 +794,21 @@ static void pip__destroy_swapchain(pip__surface& s) {
     pip__drop_texture(s.color_texture);
     pip__drop_texture(s.depth_texture);
     for (uint32_t& id : s.bloom_textures) pip__drop_texture(id);
-    vkDestroySwapchainKHR(pip__vk.device, s.swapchain, nullptr);
+    if (s.swapchain) vkDestroySwapchainKHR(pip__vk.device, s.swapchain, nullptr);
     s.views.clear();
     s.presentable.clear();
     s.swapchain = nullptr;
+}
+
+// What the scene is drawn into, at the size of the window.
+static void pip__create_scene_textures(pip__surface& s) {
+    s.color_texture = pip__take_texture_id();
+    s.depth_texture = pip__take_texture_id();
+    if (s.color_texture == UINT32_MAX || s.depth_texture == UINT32_MAX) pip__fatal("so many textures that there is no room for what a window needs", PIP__MAX_TEXTURES);
+    pip__put_in_table(s.color_texture, pip__sampler(false, true), pip__create_image(PIP__LINEAR_FORMAT, s.width, s.height, 1, PIP__SAMPLES,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT));
+    pip__put_in_table(s.depth_texture, pip__sampler(false, true), pip__create_image(PIP__DEPTH_FORMAT, s.width, s.height, 1, PIP__SAMPLES,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT), VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
 }
 
 // Builds the swapchain and render targets for the window's size. False while minimised.
@@ -715,13 +852,7 @@ static bool pip__create_swapchain(uint32_t id) {
         s.views.push_back(pip__create_view(image, pip__vk.format.format, VK_IMAGE_ASPECT_COLOR_BIT));
         s.presentable.push_back(pip__create_semaphore());
     }
-    s.color_texture = pip__take_texture_id();
-    s.depth_texture = pip__take_texture_id();
-    if (s.color_texture == UINT32_MAX || s.depth_texture == UINT32_MAX) pip__fatal("so many textures that there is no room for what a window needs", PIP__MAX_TEXTURES);
-    pip__put_in_table(s.color_texture, pip__sampler(false, true), pip__create_image(PIP__LINEAR_FORMAT, s.width, s.height, 1, PIP__SAMPLES,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT));
-    pip__put_in_table(s.depth_texture, pip__sampler(false, true), pip__create_image(PIP__DEPTH_FORMAT, s.width, s.height, 1, PIP__SAMPLES,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT), VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+    pip__create_scene_textures(s);
     s.stale = false;
     return true;
 }
@@ -751,10 +882,51 @@ static void pip__gpu_add_window(uint32_t id, bool vsync) {
     pip__setup_window(id, surface, vsync);
 }
 
+static uint32_t pip__gpu_add_offscreen(uint32_t id, int width, int height) {
+    uint32_t picture = pip__take_texture_id(), mips = 1;
+    if (picture == UINT32_MAX) return 0;
+    if (id >= pip__vk.surfaces.size()) pip__vk.surfaces.resize(id + 1);
+    pip__surface& s = pip__vk.surfaces[id];
+    s = { .width = width, .height = height, .picture = picture, .readable = true };
+    while (std::max(width, height) >> mips) mips++;
+    pip__image image = pip__create_image(pip__vk.format.format, width, height, mips, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    pip__put_in_table(picture, pip__sampler(false, true), image);
+    s.images = { image.handle };
+    s.views = { pip__create_view(image.handle, pip__vk.format.format, VK_IMAGE_ASPECT_COLOR_BIT, 1) };
+    pip__create_scene_textures(s);
+
+    // black, for whoever shows it before anything was drawn
+    VkCommandBuffer cmd = pip__upload_cmd();
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, mips);
+    VkClearColorValue black{};
+    VkImageSubresourceRange all{ VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1 };
+    vkCmdClearColorImage(cmd, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+    pip__image_barrier(cmd, image.handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, 0, mips);
+    return picture;
+}
+
+static void pip__gpu_finish_offscreen(uint32_t id) {
+    pip__surface& s = pip__vk.surfaces[id];
+    if (!s.picture || !s.drawn || s.readable) return;
+    VkCommandBuffer cmd = pip__frame().cmd;
+    uint32_t mips = 1;
+    while (std::max(s.width, s.height) >> mips) mips++;
+    pip__image_barrier(cmd, s.images[0], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (mips > 1) pip__image_barrier(cmd, s.images[0], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 1, mips - 1);
+    pip__make_mips(cmd, s.images[0], s.width, s.height, mips);
+    s.readable = true;
+}
+
 static void pip__gpu_remove_window(uint32_t id) {
     pip__surface& s = pip__vk.surfaces[id];
     pip__destroy_swapchain(s);
     pip__destroy_mirror(s);
+    if (s.picture) { pip__gpu_free_texture(s.picture); s = {}; return; }
     for (auto semaphore : s.acquired) vkDestroySemaphore(pip__vk.device, semaphore, nullptr);
     vkDestroySurfaceKHR(pip__vk.instance, s.handle, nullptr);
     s = {};
@@ -767,7 +939,8 @@ static bool pip__gpu_begin_frame() {
     bool any = false;
     for (uint32_t id = 0; id < pip__vk.surfaces.size(); id++) {
         pip__surface& s = pip__vk.surfaces[id];
-        s.active = s.drawn = false;
+        s.active = s.picture != 0;
+        s.drawn = false;
         while (s.handle && !s.active) {
             if ((!s.swapchain || s.stale) && !pip__create_swapchain(id)) break;
             VkResult result = vkAcquireNextImageKHR(pip__vk.device, s.swapchain, UINT64_MAX, s.acquired[pip__gpu_slot()], nullptr, &s.image);
@@ -936,17 +1109,19 @@ static void pip__gpu_begin_pass(uint32_t window, pip__pass pass) {
         pip__image_barrier(cmd, pip__vk.textures[s.color_texture].handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                            PIP__COLOR_STAGE | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, PIP__COLOR_WRITE, PIP__COLOR_STAGE, PIP__COLOR_WRITE);
         pip__image_barrier(cmd, pip__vk.textures[s.depth_texture].handle, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                           PIP__DEPTH_STAGES | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, PIP__DEPTH_WRITE, PIP__DEPTH_STAGES, PIP__DEPTH_WRITE | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+                           PIP__DEPTH_STAGES | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, PIP__DEPTH_WRITE, PIP__DEPTH_STAGES, PIP__DEPTH_WRITE | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
         pip__begin_scene_part(s, false, false);
         return;
     }
     VkRenderingAttachmentInfo color{ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = s.views[s.image],
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .loadOp = s.drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE };
-    pip__image_barrier(cmd, s.images[s.image], VK_IMAGE_ASPECT_COLOR_BIT, s.drawn ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, PIP__COLOR_STAGE, PIP__COLOR_WRITE,
+    VkImageLayout now = !s.drawn ? VK_IMAGE_LAYOUT_UNDEFINED : s.readable ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    pip__image_barrier(cmd, s.images[s.image], VK_IMAGE_ASPECT_COLOR_BIT, now, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       PIP__COLOR_STAGE | (s.picture ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0), PIP__COLOR_WRITE,
                        PIP__COLOR_STAGE, PIP__COLOR_WRITE | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
     s.drawn = true;
+    s.readable = false;
     pip__begin_window_rendering(s, color, nullptr);
 }
 
@@ -982,6 +1157,11 @@ static void pip__gpu_end_scene_pass(uint32_t window) {
     pip__image_barrier(pip__frame().cmd, pip__vk.textures[pip__vk.surfaces[window].color_texture].handle, VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, PIP__COLOR_STAGE, PIP__COLOR_WRITE,
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+static void pip__gpu_read_scene_depth(uint32_t window, bool was_see_through) {
+    pip__image_barrier(pip__frame().cmd, pip__vk.textures[pip__vk.surfaces[window].depth_texture].handle, VK_IMAGE_ASPECT_DEPTH_BIT,
+                       was_see_through ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+                       PIP__DEPTH_STAGES, PIP__DEPTH_WRITE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 static void pip__gpu_end_pass() { vkCmdEndRendering(pip__frame().cmd); }
 
@@ -1041,16 +1221,18 @@ static void pip__gpu_end_frame() {
     std::vector<pip__buffer> captured;
     for (auto& [window, rgb] : pip__vk.captures) {
         pip__surface& s = pip__vk.surfaces[window];
-        if (!s.drawn) { pip__gpu_begin_pass(window, PIP__PASS_OVERLAY); pip__gpu_end_pass(); }
+        if (!s.drawn && !s.picture) { pip__gpu_begin_pass(window, PIP__PASS_OVERLAY); pip__gpu_end_pass(); }
+        const VkImageLayout now = s.picture ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const VkPipelineStageFlags2 used = PIP__COLOR_STAGE | (s.picture ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0);
         pip__buffer pixels = pip__gpu_create_buffer((uint64_t)s.width * s.height * 4, PIP__CPU_READS);
         const auto COPY = VK_PIPELINE_STAGE_2_COPY_BIT;
         VkImage image = s.images[s.image];
-        pip__image_barrier(slot.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           PIP__COLOR_STAGE, PIP__COLOR_WRITE, COPY, VK_ACCESS_2_TRANSFER_READ_BIT);
+        pip__image_barrier(slot.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, now, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           used, PIP__COLOR_WRITE, COPY, VK_ACCESS_2_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{ .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { (uint32_t)s.width, (uint32_t)s.height, 1 } };
         vkCmdCopyImageToBuffer(slot.cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkBuffer)pixels.handle, 1, &copy);
-        pip__image_barrier(slot.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                           COPY, 0, PIP__COLOR_STAGE, PIP__COLOR_WRITE);
+        pip__image_barrier(slot.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, now,
+                           COPY, 0, used, s.picture ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : PIP__COLOR_WRITE);
         pip__gpu_sync(PIP__USE_COPY, PIP__USE_CPU);
         captured.push_back(pixels);
     }
@@ -1061,7 +1243,7 @@ static void pip__gpu_end_frame() {
     std::vector<uint32_t> images, ids;
     for (uint32_t id = 0; id < pip__vk.surfaces.size(); id++) {
         pip__surface& s = pip__vk.surfaces[id];
-        if (!s.active) continue;
+        if (!s.active || s.picture) continue;
         if (!s.drawn) { pip__gpu_begin_pass(id, PIP__PASS_OVERLAY); pip__gpu_end_pass(); }      // leaves it black
         pip__image_barrier(slot.cmd, s.images[s.image], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, PIP__COLOR_STAGE, PIP__COLOR_WRITE, VK_PIPELINE_STAGE_2_NONE, 0);
@@ -1074,10 +1256,17 @@ static void pip__gpu_end_frame() {
     }
     vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.timestamps, (uint32_t)slot.stages.size() + 1);
     PIP__VK(vkEndCommandBuffer(slot.cmd));
-    VkCommandBufferSubmitInfo cmd{ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = slot.cmd };
+    std::vector<VkCommandBufferSubmitInfo> cmds;
+    if (pip__vk.uploads.cmd) {
+        PIP__VK(vkEndCommandBuffer(pip__vk.uploads.cmd));
+        cmds.push_back({ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = pip__vk.uploads.cmd });
+        slot.when_done.push_back([batch = std::move(pip__vk.uploads)]() mutable { pip__free_uploads(batch); });
+        pip__vk.uploads = {};
+    }
+    cmds.push_back({ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = slot.cmd });
     VkSubmitInfo2 submit{ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                           .waitSemaphoreInfoCount = (uint32_t)waits.size(), .pWaitSemaphoreInfos = waits.data(),
-                          .commandBufferInfoCount = 1, .pCommandBufferInfos = &cmd,
+                          .commandBufferInfoCount = (uint32_t)cmds.size(), .pCommandBufferInfos = cmds.data(),
                           .signalSemaphoreInfoCount = (uint32_t)signals.size(), .pSignalSemaphoreInfos = signals.data() };
     PIP__VK(vkQueueSubmit2(pip__vk.queue, 1, &submit, slot.done));
     slot.submitted = true;

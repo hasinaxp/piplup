@@ -25,6 +25,146 @@ static std::vector<std::string> field_names(const char* path, const char* openin
     return names;
 }
 
+// Sound: files of every kind, then the mixer without a sound card.
+static int check_sound() {
+    const float turn = 2 * PIP_PI;
+    // loudness of one note in a piece of sound
+    auto note = [&](const std::vector<float>& s, int channels, int c, double hz, size_t from, size_t count) {
+        double re = 0, im = 0;
+        for (size_t i = from; i < from + count; i++) { double a = 2 * 3.14159265358979 * hz * i / PIP__AUDIO_RATE; re += s[i * channels + c] * cos(a); im += s[i * channels + c] * sin(a); }
+        return (float)(2 * sqrt(re * re + im * im) / count);
+    };
+    for (auto [format, bits] : { std::pair{ 1, 8 }, { 1, 16 }, { 1, 24 }, { 1, 32 }, { 3, 32 }, { 3, 64 } }) {
+        std::vector<uint8_t> file;
+        auto put = [&](uint64_t v, int bytes) { for (int i = 0; i < bytes; i++) file.push_back((uint8_t)(v >> (i * 8))); };
+        auto name = [&](const char* text) { file.insert(file.end(), text, text + 4); };
+        int count = 101, bytes = bits / 8;
+        name("RIFF"); put(0, 4); name("WAVE"); name("junk"); put(3, 4); put(0, 4);         // an odd piece is padded
+        name("fmt "); put(16, 4); put(format, 2); put(1, 2); put(44100, 4); put(44100 * bytes, 4); put(bytes, 2); put(bits, 2);
+        name("data"); put(count * bytes, 4);
+        for (int i = 0; i < count; i++) {
+            double v = i / 50.0 - 1;
+            float f = (float)v;
+            uint64_t raw = 0;
+            if (format == 3) memcpy(&raw, bits == 32 ? (void*)&f : (void*)&v, bytes);
+            else raw = (uint64_t)((int64_t)llround(v * (pow(2, bits - 1) - 1)) + (bits == 8 ? 128 : 0));
+            put(raw, bytes);
+        }
+        pip__pcm pcm;
+        CHECK(!pip__read_wav(file, pcm) && pcm.rate == 44100 && pcm.channels == 1 && (int)pcm.samples.size() == count);
+        for (int i = 0; i < count; i++) CHECK(fabsf(pcm.samples[i] - (i / 50.0f - 1)) < 0.017f);
+        // damaged ones are refused or cut short, never read past the end
+        uint32_t dice = 7;
+        for (int i = 0; i < 300; i++) {
+            std::vector<uint8_t> broken(file.begin(), file.begin() + (i < 150 ? file.size() * i / 150 : file.size()));
+            if (i >= 150) for (int k = 0; k < 4; k++) { dice = dice * 1664525 + 1013904223; broken[dice % 56] = (uint8_t)(dice >> 24); }
+            pip__pcm any;
+            pip__read_wav(broken, any);
+        }
+    }
+
+    // 44100 to 48000 keeps the notes and adds no others; from 96000, what is too high to hold is gone and not folded down
+    std::vector<float> wave(44100);
+    for (int i = 0; i < 44100; i++) wave[i] = 0.5f * sinf(turn * 1000 * i / 44100) + 0.25f * (float)sin(2 * 3.14159265358979 * 15000 * i / 44100);
+    std::vector<float> there = pip__resample(wave.data(), 44100, 1, 44100);
+    CHECK(there.size() == 48000 && fabsf(note(there, 1, 0, 1000, 4800, 38400) - 0.5f) < 0.001f && fabsf(note(there, 1, 0, 15000, 4800, 38400) - 0.25f) < 0.001f);
+    CHECK(note(there, 1, 0, 48000 - 44100 + 15000, 4800, 38400) < 0.0001f && note(there, 1, 0, 44100 - 15000 - 24000 + 100, 4800, 38400) < 0.0001f);
+    wave.assign(96000, 0);
+    for (int i = 0; i < 96000; i++) wave[i] = (float)sin(2 * 3.14159265358979 * 30000 * i / 96000);
+    there = pip__resample(wave.data(), 96000, 1, 96000);
+    for (size_t i = 100; i < there.size() - 100; i++) CHECK(fabsf(there[i]) < 0.0005f);
+    // a loop stays seamless: 100 whole waves join at the ends as smoothly as anywhere
+    wave.resize(22050);
+    for (int i = 0; i < 22050; i++) wave[i] = (float)cos(2 * 3.14159265358979 * i * 100 / 22050);
+    there = pip__resample(wave.data(), 22050, 1, 22050);
+    for (size_t i = 0; i < there.size(); i++) CHECK(fabsf(there[(i + 1) % there.size()] - there[i]) < 0.0135f);
+
+    // The mixer, driven by hand. Voices are made as pip_play does, which needs a window.
+    std::vector<int16_t> tone(48000), half(24000, 16384);
+    for (int i = 0; i < 48000; i++) tone[i] = (int16_t)(16384 * sin(2 * 3.14159265358979 * 440 * i / 48000));
+    uint32_t plays = 0;
+    auto start = [&](int slot, const std::vector<int16_t>& s, const pip_play_desc& desc) {
+        pip__sfx.voices[slot] = { .handle = ++plays * PIP__MAX_VOICES + slot, .samples = s.data(), .frames = (uint32_t)s.size(), .channels = 1, .desc = desc };
+    };
+    auto mix = [&](int frames) {
+        pip__orders& o = pip__orders_to_fill();
+        o.settings = pip_audio();
+        o.waiting = false;
+        o.count = 0;
+        for (auto& v : pip__sfx.voices) if (v.handle && pip__ended[v.handle % PIP__MAX_VOICES] != v.handle) o.voices[o.count++] = v;
+        pip__send_orders();
+        std::vector<float> out(frames * 2);
+        pip__mix(out.data(), frames);
+        return out;
+    };
+    auto ended = [&](int slot) { return pip__ended[slot] == pip__sfx.voices[slot].handle; };
+    const int LATE = 127;       // the limiter's look ahead
+
+    // played at pitch 1 it comes out exactly as it went in, and then it is over
+    start(0, tone, {});
+    std::vector<float> out = mix(48480);
+    for (int i = 0; i < 48000; i++) CHECK(out[(i + LATE) * 2] == tone[i] / 32768.0f && out[(i + LATE) * 2 + 1] == out[(i + LATE) * 2]);
+    CHECK(ended(0));
+
+    // pitch, group volume, and to the right: louder there, still heard on the left, the same power
+    pip_audio().groups[3].volume = 0.5f;
+    start(0, tone, { .pitch = 2, .loop = true, .group = 3, .radius = 100, .position = v3(5, 0, 0), .size = 5 });
+    out = mix(48000);
+    float left = note(out, 2, 0, 880, 4800, 38400), right = note(out, 2, 1, 880, 4800, 38400);
+    CHECK(note(out, 2, 1, 440, 4800, 38400) < 0.001f && right > left * 2 && left > 0.05f && fabsf(sqrtf((left * left + right * right) / 2) - 0.25f) < 0.002f);
+    // half as loud at twice the distance, silent past the radius, higher when it comes closer at a tenth of the speed of sound
+    pip_audio() = {};
+    float loud[3];
+    for (int i = 0; i < 3; i++) {
+        start(0, tone, { .loop = true, .radius = 1000, .position = v3(0, 0, i == 2 ? -1000.f : -10.f * (i + 1)), .velocity = v3(0, 0, i == 1 ? 34.3f : 0), .size = 5 });
+        out = mix(48000);
+        loud[i] = note(out, 2, 0, i == 1 ? 440 / 0.9 : 440, 4800, 43200);
+    }
+    CHECK(fabsf(loud[0] - 0.25f) < 0.002f && fabsf(loud[1] / loud[0] - 0.5f) < 0.02f && loud[2] == 0);
+
+    // no clicks: starts, stops, jumps in volume, pauses and muffling move a steady level by small steps only
+    start(0, half, { .loop = true, .fade = 0.05f });
+    std::vector<float> all;
+    for (int step = 0; step < 12; step++) {
+        pip__voice_order& v = pip__sfx.voices[0];
+        v.desc.volume = step % 2 ? 0.2f : 1;
+        v.desc.paused = step == 5;
+        v.desc.muffle = step > 6 ? 0.8f : 0;
+        v.desc.pan = step == 9 ? 1.0f : 0;
+        v.stopping = step == 11;
+        out = mix(2400);
+        all.insert(all.end(), out.begin(), out.end());
+    }
+    float steepest = 0, highest = 0;
+    for (size_t i = 2; i < all.size(); i++) { steepest = fmaxf(steepest, fabsf(all[i] - all[i - 2])); highest = fmaxf(highest, all[i]); }
+    CHECK(highest > 0.49f && steepest < 0.003f && ended(0) && all.back() == 0);
+    // muffled: the low notes stay, the high ones go
+    std::vector<int16_t> chord(48000);
+    for (int i = 0; i < 48000; i++) chord[i] = (int16_t)(8000 * (sin(2 * 3.14159265358979 * 100 * i / 48000) + sin(2 * 3.14159265358979 * 5000 * i / 48000)));
+    start(0, chord, { .muffle = 0.7f });
+    out = mix(48000);
+    CHECK(note(out, 2, 0, 100, 4800, 38400) > 0.22f && note(out, 2, 0, 5000, 4800, 38400) < 0.006f);
+
+    // 300 loud voices: never above full, no hard edges, and the limiter lets go afterwards
+    for (int i = 0; i < 300; i++) start(i, tone, { .volume = 0.2f + i * 0.002f });
+    out = mix(48000);
+    float most = 0;
+    for (float s : out) most = fmaxf(most, fabsf(s));
+    CHECK(most > 0.9f && most <= 0.9801f);
+    CHECK(note(out, 2, 0, 1320, 4800, 38400) < note(out, 2, 0, 440, 4800, 38400) * 0.01f);     // clipping would make a third of it
+    mix(96000);
+    for (int i = 0; i < 300; i++) CHECK(ended(i));
+    start(0, tone, {});
+    out = mix(48000);
+    CHECK(fabsf(note(out, 2, 0, 440, 4800, 38400) - 0.5f) < 0.001f);
+    // nonsense in, silence out, and not for ever
+    start(0, tone, { .volume = NAN, .radius = 5, .position = v3(NAN, 0, 0) });
+    start(1, tone, { .pitch = -INFINITY, .muffle = NAN });
+    for (float s : mix(4800)) CHECK(s >= -1 && s <= 1);
+    for (auto& v : pip__sfx.voices) v = {};
+    return 0;
+}
+
 int main() {
     // The shaders read these structs by position. Two fields swapped once made the GPU write all over its memory.
     for (auto pair : { std::pair{ "buffer Scene {", "struct pip__gpu_scene {" }, std::pair{ "struct Cluster  {", "struct pip__gpu_cluster  {" }, std::pair{ "struct Instance {", "struct pip__gpu_instance {" }, std::pair{ "struct Material {", "struct pip__gpu_material {" },
@@ -86,6 +226,44 @@ int main() {
     CHECK(next == indices.size());
     CHECK(cone_culled > 0);     // otherwise the loop above proved nothing
 
+    // Foliage: every level covers as much as all leaves do, with ever fewer of them; grass does not grow taller.
+    for (bool grass : { false, true }) {
+        std::vector<pip_vertex> bush;
+        std::vector<uint32_t> triangles, all;
+        srand(1);
+        auto random = [] { return rand() / (float)RAND_MAX * 2 - 1; };
+        for (int i = 0; i < 6000; i++) {
+            vec3 at = { random(), grass ? 0 : random(), random() }, n = v3norm({ random(), grass ? 0 : random(), random() + 0.01f });
+            vec3 side = grass ? v3cross({ 0, 1, 0 }, n) : v3norm(v3cross(n, { 0.3f, 1, 0.2f })), up = grass ? v3(0, 1, 0) : v3cross(n, side);
+            float wide = grass ? 0.004f : 0.02f, tall = grass ? 0.3f : 0.02f;
+            uint32_t start = (uint32_t)bush.size();
+            for (int k = 0; k < 4; k++) bush.push_back({ v3add(at, v3add(v3scale(side, k == 1 || k == 2 ? wide : -wide), v3scale(up, k > 1 ? tall : 0))), n, {} });
+            for (uint32_t k : { 0, 1, 2, 0, 2, 3 }) triangles.push_back(start + k);
+        }
+        auto levels = pip__build_clusters({ bush.data(), (uint32_t)bush.size(), triangles.data(), (uint32_t)triangles.size() }, all);
+        std::vector<pip_vertex> extra;
+        pip__add_lods(bush.data(), (uint32_t)bush.size(), all, levels, &extra);
+        bush.insert(bush.end(), extra.begin(), extra.end());
+        size_t before = SIZE_MAX, most = 0;
+        float full = 0;
+        for (float error : { 0.f, 0.02f, 0.1f, 1.f, 1e20f }) {      // the clusters that are right up to this
+            float area = 0, top = 0;
+            size_t count = 0;
+            for (auto& c : levels) if (c.lod_error <= error && c.coarser_error > error) for (uint32_t i = 0; i < c.triangle_count * 3; i += 3) {
+                vec3 p[3];
+                for (int k = 0; k < 3; k++) { CHECK(all[c.first_index + i + k] < bush.size()); p[k] = bush[all[c.first_index + i + k]].position; top = fmaxf(top, p[k].y); }
+                area += v3len(v3cross(v3sub(p[1], p[0]), v3sub(p[2], p[0]))) / 2;
+                count++;
+            }
+            if (!full) { full = area; most = count; CHECK(count == triangles.size() / 3); }
+            CHECK(fabsf(area / full - 1) < 0.05f);
+            CHECK(count <= before);
+            if (grass && error <= 0.1f) CHECK(top < 0.301f);     // when this is a pixel, a blade is three tall
+            before = count;
+        }
+        CHECK(before * 20 < most);
+    }
+
     // Levels of detail: seen from anywhere, what cull.comp picks from a closed ball is closed too, and near the real shape.
     {
         const int rings = 64, segments = 128;
@@ -104,7 +282,9 @@ int main() {
                 if (r < rings - 1) for (uint32_t i : { a + 1, b + 1, b }) triangles.push_back(i);
             }
         auto levels = pip__build_clusters({ ball.data(), (uint32_t)ball.size(), triangles.data(), (uint32_t)triangles.size() }, all);
-        pip__add_lods(ball.data(), (uint32_t)ball.size(), all, levels);
+        std::vector<pip_vertex> extra;
+        pip__add_lods(ball.data(), (uint32_t)ball.size(), all, levels, &extra);
+        CHECK(extra.empty());       // it is no foliage
         std::vector<uint32_t> point_of = pip__find_points(ball.data(), (uint32_t)ball.size());
         size_t fewest = SIZE_MAX;
         for (float away : { 1.1f, 1.5f, 3.f, 6.f, 12.f, 25.f, 50.f, 200.f, 5000.f }) {
@@ -130,7 +310,7 @@ int main() {
         }
         CHECK(fewest < 200);        // of 16128
 
-        // loose blades of grass must not vanish one by one
+        // where they cannot be thinned out (meshes with bones), loose blades of grass must not vanish one by one
         std::vector<pip_vertex> grass;
         std::vector<uint32_t> blades;
         for (int i = 0; i < 1000; i++) {
@@ -138,9 +318,14 @@ int main() {
             for (vec3 p : { v3(0, 0, 0), v3(0.01f, 0, 0), v3(0.005f, 0.3f, 0) }) { blades.push_back((uint32_t)grass.size()); grass.push_back({ v3add(at, p), v3(0, 0, 1), {} }); }
         }
         levels = pip__build_clusters({ grass.data(), 3000, blades.data(), 3000 }, all);
-        pip__add_lods(grass.data(), 3000, all, levels);
+        pip__add_lods(grass.data(), 3000, all, levels, nullptr);
         for (auto& c : levels) CHECK(c.coarser_error > 0.1f);
     }
+
+    // which functions a shader of the game brings along
+    CHECK(pip__defines("void surface(inout Surface s) {}", "void", "surface") && pip__defines("vec3\nlighting (Surface s)", "vec3", "lighting"));
+    CHECK(!pip__defines("// void surface(inout Surface s) {}\n/* void surface() */ void my_surface() {}", "void", "surface"));
+    CHECK(!pip__defines("void f() { surface(s); } /* never closed", "void", "surface") && !pip__defines("", "void", "surface"));
 
     // images survive being saved and loaded; noise, flat areas and repeats take different paths
     const char* file = "build\\check.png";
@@ -371,6 +556,58 @@ int main() {
         CHECK(pip_particle_count({ 1 }) == 0);
         pip_free_emitter({ 1 });
     }
+
+    // compressed textures: read back as the format says, close to the original, and every level is there
+    {
+        const int W = 70, H = 33;
+        std::vector<uint8_t> picture(W * H * 4);
+        for (int i = 0; i < W * H; i++) {
+            float x = i % W / 70.0f, y = i / W / 33.0f, wave = 0.5f + 0.5f * sinf(x * 9 + y * 5);
+            for (int k = 0; k < 4; k++) picture[i * 4 + k] = (uint8_t)(255 * (k == 3 ? y : k == 1 ? 1 - wave : wave * 0.8f));
+        }
+        int levels = 0;
+        std::vector<uint8_t> blocks = pip__bc7_levels(picture.data(), W, H, true, levels);
+        size_t expected = 0;
+        for (int l = 0; l < levels; l++) expected += (size_t)((std::max(W >> l, 1) + 3) / 4) * ((std::max(H >> l, 1) + 3) / 4) * 16;
+        CHECK(levels == 7 && blocks.size() == expected);
+        double off = 0;
+        for (int i = 0; i < W * H; i++) {
+            const uint8_t* block = &blocks[(size_t)(i / W / 4 * ((W + 3) / 4) + i % W / 4) * 16];
+            auto bits = [&](int at, int count) { int v = 0; for (int b = 0; b < count; b++) v |= (block[(at + b) / 8] >> (at + b) % 8 & 1) << b; return v; };
+            CHECK(bits(0, 7) == 64);
+            int pixel = i / W % 4 * 4 + i % W % 4, step = pixel ? bits(68 + (pixel - 1) * 4, 4) : bits(65, 3), weight = PIP__BC7_STEPS[step];
+            for (int k = 0; k < 4; k++) {
+                int from = bits(7 + k * 14, 7) * 2 + bits(63, 1), to = bits(14 + k * 14, 7) * 2 + bits(64, 1);
+                int d = ((64 - weight) * from + weight * to + 32) / 64 - picture[i * 4 + k];
+                off += d * d;
+            }
+        }
+        CHECK(sqrt(off / (W * H * 4)) < 3);     // out of 255
+    }
+
+    // the cache gives back what was put in, and takes a damaged or foreign file for a missing one
+    {
+        std::string folder = (std::filesystem::temp_directory_path() / "piplup_check_cache").string();
+        pip__start_cache(folder.c_str());
+        pip__blob in, out;
+        in.put(std::vector<uint32_t>{ 1, 2, 3 });
+        in.put(std::vector<vec4>{});
+        pip__save_cached(42, in);
+        std::vector<uint32_t> numbers;
+        std::vector<vec4> none;
+        if (!pip__cache.folder.empty()) {       // PIP_CACHE=0
+            CHECK(pip__load_cached(42, out) && out.get(numbers) && out.get(none) && numbers == (std::vector<uint32_t>{ 1, 2, 3 }) && none.empty() && !out.get(none));
+            CHECK(!pip__load_cached(43, out));
+            std::vector<uint8_t> stored;
+            CHECK(pip__platform_read_file(pip__cache_path(42).c_str(), stored));
+            stored[stored.size() - 9] ^= 1;
+            CHECK(pip__platform_write_file(pip__cache_path(42).c_str(), stored.data(), stored.size()) && !pip__load_cached(42, out));
+            std::filesystem::remove(pip__cache_path(42));
+        }
+        pip__cache.folder.clear();
+    }
+
+    if (check_sound()) return 1;
 
     // misuse reports an error instead of crashing
     CHECK(pip_gen_cube(v3(1, 1, 1)).id == 0 && pip_error_count() > 0);

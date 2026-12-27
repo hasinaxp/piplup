@@ -16,16 +16,20 @@ vec3 from_srgb(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4
 void main() {
     // Each sample is tone mapped before averaging: otherwise one very bright sample wins and edges turn jagged.
     vec3 sum = vec3(0), glow = vec3(0);
+    float alpha = 0;
     if (scene.bloom > 0) glow = textureLod(textures[nonuniformEXT(scene.bloom_map)], gl_FragCoord.xy / textureSize(multisampled[nonuniformEXT(scene.screen)]), 0).rgb;
     for (int i = 0; i < 4; i++) {
-        vec3 c = texelFetch(multisampled[nonuniformEXT(scene.screen)], ivec2(gl_FragCoord.xy), i).rgb;
+        vec4 texel = texelFetch(multisampled[nonuniformEXT(scene.screen)], ivec2(gl_FragCoord.xy), i);
+        vec3 c = texel.rgb;
+        alpha += texel.a / 4;
         if (scene.debug_view != 0) { sum += c; continue; }
         c = mix(c, glow, scene.bloom);      // light is spread, not added: the picture gets no brighter
         c *= scene.balance.rgb * scene.exposure;
         if (scene.balance.w != 1) c = pow(c / 0.18, vec3(scene.balance.w)) * 0.18;      // turns around middle grey
         sum += tonemap(c);
     }
-    vec3 c = sum / 4;
+    if (scene.transparent == 0) alpha = 1;
+    vec3 c = sum / 4 / max(alpha, 1e-4);
     if (scene.debug_view == 0) {
         c = max(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, scene.shadows.w), 0);
         c = to_srgb(c);         // from here on even steps look even, which is what one grades by
@@ -39,5 +43,5 @@ void main() {
         }
         c = from_srgb(c);       // the window encodes it again
     }
-    out_color = vec4(c, 1);
+    out_color = vec4(c, 1) * alpha;
 }

@@ -9,7 +9,7 @@ layout(location = 0) out vec2 out_local;            // pixels from the centre, b
 layout(location = 1) out vec2 out_uv;
 layout(location = 2) flat out vec4 out_color;
 layout(location = 3) flat out vec4 out_shape;       // half size, radius, thickness
-layout(location = 4) flat out uvec2 out_texture;    // id, is it a letter
+layout(location = 4) flat out uvec2 out_texture;    // id; 1 = a letter, 2 = colours multiplied by alpha
 layout(location = 5) flat out vec4 out_uv_bounds;
 
 void main() {
@@ -17,7 +17,7 @@ void main() {
     Quad q = quads.v[gl_InstanceIndex];
     // one pixel bigger all round, so the smooth edge has room
     vec2 half_size = max(q.half_size, vec2(1e-4)), corner = corners[gl_VertexIndex];
-    out_local = corner * (half_size + (q.is_letter != 0 ? 0 : 1));
+    out_local = corner * (half_size + (q.is_letter == 1 ? 0 : 1));
     out_uv = mix(q.uv.xy, q.uv.zw, out_local / half_size * 0.5 + 0.5);
     out_uv_bounds = vec4(min(q.uv.xy, q.uv.zw), max(q.uv.xy, q.uv.zw));
     vec4 c = unpackUnorm4x8(q.color);
